@@ -13,6 +13,18 @@ const LoopAdapter& loop_adapter() {
     return none;
 }
 
+const LoopSchedule& loop_schedule() {
+    static const LoopSchedule none{};
+    return none;
+}
+
+bool loop_schedule_set(const std::string&, float, int64_t, std::string&, std::string& err) {
+    err = "loop_schedule: --loop-schedule is only supported on CUDA/HIP builds";
+    return false;
+}
+
+void loop_schedule_clear() {}
+
 bool loop_adapter_load(const std::string&, int, float, int64_t, int64_t, int64_t, std::string&, std::string& err, bool,
                        int32_t, int32_t) {
     err = "loop_adapter: --loop-adapter is only supported on CUDA/HIP builds";
@@ -79,6 +91,10 @@ void loop_cd_hidden(const float*, const float*, float*, float, int, void*) {
 
 void loop_cd_hidden_per_tok(const float*, const float*, float*, const float*, int, void*) {
     throw std::runtime_error("loop_cd_hidden_per_tok: --loop-adapter is only supported on CUDA/HIP builds");
+}
+
+void loop_blend_residual(float*, const float*, float, int64_t, void*) {
+    throw std::runtime_error("loop_blend_residual: --loop-schedule is only supported on CUDA/HIP builds");
 }
 
 }  // namespace strata::kernels

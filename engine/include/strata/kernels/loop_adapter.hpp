@@ -61,6 +61,27 @@ struct LoopStep {
     bool run_cross_pass_mixer = false; ///< true before every core_step on pass >= 1
     bool materialize_after = false;    ///< true if R must be materialized at end of this step
     bool pending_before = false;       ///< true if previous step left a deferred FFN write
+    bool first_visit = true;           ///< true ONLY on the first step that visits `layer`
+    bool commit_state = true;          ///< true ONLY on the final step that visits `layer` (last_seen[layer])
+    float damp_alpha = 1.0f;           ///< 1.0f = full update; <1.0f blends R = alpha*R_out + (1-alpha)*R_in
+};
+
+/// Adapter-free schedule-driven layer execution (--loop-schedule / --loop-damp).
+/// Supports forward loops, palindrome bounces (e.g. 0-15,16-23,22-16,17-23,24-39), and damped multi-band loops
+/// with zero extra persistent KV/GDN VRAM (ephemeral non-final visits, commit strictly on last_seen[layer]).
+struct LoopScheduleStepSpec {
+    int64_t layer = 0;
+    float damp_alpha = 1.0f;
+    bool damp_explicit = false;
+};
+
+struct LoopSchedule {
+    bool active = false;
+    bool has_damp = false;
+    float default_damp = 1.0f;
+    std::string spec;
+    uint64_t hash = 0;
+    std::vector<LoopScheduleStepSpec> raw;
 };
 
 struct LoopAdapter {
@@ -116,6 +137,22 @@ struct LoopAdapter {
 
 /// Global loaded loop adapter (unloaded by default).
 const LoopAdapter& loop_adapter();
+
+/// Global adapter-free layer schedule (inactive by default).
+const LoopSchedule& loop_schedule();
+
+inline bool loop_schedule_active() { return loop_schedule().active; }
+inline bool loop_schedule_has_damp() { return loop_schedule().active && loop_schedule().has_damp; }
+inline bool loop_any_active() { return loop_adapter().loaded() || loop_schedule_active(); }
+
+/// Parse & validate `--loop-schedule SPEC` (comma-separated `A` or `A-B` inclusive ascending/descending ranges with
+/// optional `@ALPHA` residual damping in (0, 1]) and `--loop-damp DEFAULT_DAMP` (applied to repeat visits).
+/// An identity schedule `0-(n_layers-1)` with alpha==1 leaves `active = false` so the stock path is untouched.
+bool loop_schedule_set(const std::string& spec, float default_damp, int64_t n_layers, std::string& summary,
+                       std::string& err);
+
+/// Clear any active adapter-free layer schedule.
+void loop_schedule_clear();
 
 /// Load adapter checkpoint (`.safetensors` + optional sibling `.json`), pre-fold all pass gates for
 /// `num_passes`, and upload FP32 weights + tiny fixed scratch buffers to the current CUDA device.
@@ -216,6 +253,8 @@ inline uint64_t loop_cache_key_for(bool loaded, int active_passes, float cd_omeg
 }
 
 inline uint64_t loop_cache_key(int active_passes, float cd_omega, bool cd_thinking) {
+    const LoopSchedule& ls = loop_schedule();
+    if (ls.active) return active_passes == 1 ? 1ull : ls.hash;
     const LoopAdapter& la = loop_adapter();
     return loop_cache_key_for(la.loaded(), active_passes, cd_omega, cd_thinking, la.think_start_id, la.think_end_id);
 }
@@ -255,12 +294,17 @@ bool loop_split_cyclic(const std::vector<int64_t>& stage_begin);
 /// and r the layer's rank among them - the order session_init carves the stage's extra slots in.
 std::vector<LoopVisit> build_loop_itinerary(int64_t n_layers, int64_t qsa_interval, const std::vector<int64_t>& stage_begin);
 
-/// Does a step's output feed a DFlash2 tap?  Outside the core only pass 0 runs; inside it the last pass is final.
+/// Does a step's output feed a DFlash2 tap?  For adapter-free schedules, strictly on `commit_state` (last_seen[layer]).
+/// For trained adapters, outside the core only pass 0 runs; inside it the last pass is final.
 inline bool loop_tap_pass(const LoopStep& s, const LoopAdapter& la, bool bypass = false) {
+    if (loop_schedule_active() && !bypass) return s.commit_state;
     if (!la.loaded() || bypass) return true;
     const bool core = s.layer >= la.core_start && s.layer < la.core_end;
     return core ? s.pass == la.num_passes - 1 : s.pass == 0;
 }
+
+/// Residual damping blend for schedule-driven repeat visits: R_cur[i] = alpha * R_cur[i] + (1 - alpha) * R_in[i].
+void loop_blend_residual(float* R_cur, const float* R_in, float alpha, int64_t n_floats, void* stream);
 
 /// Anchor-grounded 4-stream HCWorkspaceEntry for `pass_idx = pass - 1` (`0 .. T-2`).
 /// `anchor`, `m_prev`, `R_out` are `[n_tok, hc_dim]` contiguous FP32 on device (`R_out` may alias `m_prev`).

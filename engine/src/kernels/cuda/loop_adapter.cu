@@ -1068,9 +1068,178 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
     return finish_store(st, cfg, total_hooks, max_in_dim, err);
 }
 
+LoopSchedule g_sched;
+
+__global__ void loop_blend_residual_kernel(float* __restrict__ R_cur, const float* __restrict__ R_in, float alpha,
+                                           int64_t n_floats) {
+    const int64_t i = (int64_t) blockIdx.x * (int64_t) blockDim.x + (int64_t) threadIdx.x;
+    if (i < n_floats) {
+        const float one_minus = 1.0f - alpha;
+        R_cur[i] = alpha * R_cur[i] + one_minus * R_in[i];
+    }
+}
+
+bool parse_i64_strict(const std::string& s, int64_t& out) {
+    if (s.empty()) return false;
+    char* ep = nullptr;
+    const long long v = std::strtoll(s.c_str(), &ep, 10);
+    if (ep != s.c_str() + s.size()) return false;
+    out = (int64_t) v;
+    return true;
+}
+
+bool parse_f32_strict(const std::string& s, float& out) {
+    if (s.empty()) return false;
+    char* ep = nullptr;
+    const float v = std::strtof(s.c_str(), &ep);
+    if (ep != s.c_str() + s.size() || !std::isfinite(v)) return false;
+    out = v;
+    return true;
+}
+
+std::string trim_ws(const std::string& s) {
+    size_t a = 0, b = s.size();
+    while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) ++a;
+    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) --b;
+    return s.substr(a, b - a);
+}
+
 }  // namespace
 
 const LoopAdapter& loop_adapter() { return g_pub; }
+
+const LoopSchedule& loop_schedule() { return g_sched; }
+
+void loop_schedule_clear() { g_sched = LoopSchedule{}; }
+
+bool loop_schedule_set(const std::string& spec, float default_damp, int64_t n_layers, std::string& summary,
+                       std::string& err) {
+    loop_schedule_clear();
+    if (n_layers <= 0) {
+        err = "loop_schedule: invalid model layer count";
+        return false;
+    }
+    if (!std::isfinite(default_damp) || default_damp <= 0.0f || default_damp > 1.0f) {
+        err = "loop_schedule: --loop-damp must be in (0, 1] (got " + std::to_string(default_damp) + ")";
+        return false;
+    }
+    const std::string cleaned = trim_ws(spec);
+    if (cleaned.empty()) {
+        err = "loop_schedule: --loop-schedule cannot be empty";
+        return false;
+    }
+    std::vector<LoopScheduleStepSpec> raw;
+    size_t pos = 0;
+    while (pos <= cleaned.size()) {
+        const size_t comma = cleaned.find(',', pos);
+        const std::string tok = trim_ws(cleaned.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos));
+        if (tok.empty()) {
+            err = "loop_schedule: empty segment in schedule '" + cleaned + "'";
+            return false;
+        }
+        std::string range_s = tok;
+        float step_damp = 1.0f;
+        bool damp_explicit = false;
+        const size_t at = tok.find('@');
+        if (at != std::string::npos) {
+            range_s = trim_ws(tok.substr(0, at));
+            const std::string ds = trim_ws(tok.substr(at + 1));
+            if (!parse_f32_strict(ds, step_damp) || step_damp <= 0.0f || step_damp > 1.0f) {
+                err = "loop_schedule: invalid damping '@" + ds + "' in segment '" + tok + "' (expected (0, 1])";
+                return false;
+            }
+            damp_explicit = true;
+        }
+        const size_t dash = range_s.find('-');
+        int64_t a = -1, b = -1;
+        if (dash == std::string::npos) {
+            if (!parse_i64_strict(range_s, a)) {
+                err = "loop_schedule: invalid layer index '" + range_s + "'";
+                return false;
+            }
+            b = a;
+        } else {
+            const std::string sa = trim_ws(range_s.substr(0, dash));
+            const std::string sb = trim_ws(range_s.substr(dash + 1));
+            if (!parse_i64_strict(sa, a) || !parse_i64_strict(sb, b)) {
+                err = "loop_schedule: invalid range '" + range_s + "'";
+                return false;
+            }
+        }
+        if (a < 0 || a >= n_layers || b < 0 || b >= n_layers) {
+            err = "loop_schedule: layer index out of bounds [0.." + std::to_string(n_layers - 1) + "] in '" + tok + "'";
+            return false;
+        }
+        const int64_t dir = (b >= a) ? 1 : -1;
+        for (int64_t l = a;; l += dir) {
+            raw.push_back(LoopScheduleStepSpec{l, step_damp, damp_explicit});
+            if (l == b) break;
+        }
+        if (comma == std::string::npos) break;
+        pos = comma + 1;
+    }
+
+    std::vector<int> counts((size_t) n_layers, 0);
+    for (const auto& r : raw) ++counts[(size_t) r.layer];
+    for (int64_t l = 0; l < n_layers; ++l) {
+        if (counts[(size_t) l] == 0) {
+            err = "loop_schedule: missing physical layer " + std::to_string(l) +
+                  " (every layer 0.." + std::to_string(n_layers - 1) + " must appear at least once)";
+            return false;
+        }
+    }
+
+    // Resolve effective damping per step and check identity fast-path.
+    std::vector<bool> seen((size_t) n_layers, false);
+    bool is_identity = ((int64_t) raw.size() == n_layers);
+    bool has_damp = false;
+    int backward_edges = 0;
+    uint64_t h = 1469598103934665603ull;
+    auto mix = [&](uint64_t v) {
+        for (int i = 0; i < 8; ++i) {
+            h ^= (v >> (i * 8)) & 0xffu;
+            h *= 1099511628211ull;
+        }
+    };
+    mix(0x5343484544554c45ull);  // "SCHEDULE"
+    for (size_t i = 0; i < raw.size(); ++i) {
+        const int64_t l = raw[i].layer;
+        const bool first = !seen[(size_t) l];
+        seen[(size_t) l] = true;
+        const float alpha = raw[i].damp_explicit ? raw[i].damp_alpha : (first ? 1.0f : default_damp);
+        raw[i].damp_alpha = alpha;
+        raw[i].damp_explicit = true;
+        if (alpha < 1.0f) has_damp = true;
+        if (is_identity && (l != (int64_t) i || alpha != 1.0f)) is_identity = false;
+        if (i > 0 && raw[i].layer < raw[i - 1].layer) ++backward_edges;
+        mix((uint64_t) l);
+        uint32_t abits = 0;
+        std::memcpy(&abits, &alpha, sizeof abits);
+        mix((uint64_t) abits);
+    }
+
+    if (is_identity) {
+        summary = "identity (0-" + std::to_string(n_layers - 1) + ", " + std::to_string(n_layers) +
+                  " steps; stock fast path)";
+        return true;
+    }
+
+    g_sched.active = true;
+    g_sched.has_damp = has_damp;
+    g_sched.default_damp = default_damp;
+    g_sched.spec = cleaned;
+    g_sched.hash = h < 2 ? h + 2 : h;
+    g_sched.raw = std::move(raw);
+
+    int max_visits = 0;
+    for (int c : counts) max_visits = std::max(max_visits, c);
+    char buf[256];
+    std::snprintf(buf, sizeof buf, "%zu steps (+%lld extra over %lld layers, max %dx/layer, %d reverse edges, damp=%s)",
+                  g_sched.raw.size(), (long long) g_sched.raw.size() - (long long) n_layers, (long long) n_layers,
+                  max_visits, backward_edges, has_damp ? "on" : "off");
+    summary = buf;
+    return true;
+}
 
 const LoopLoraPair* LoopAdapter::lora(int pass, int64_t layer, LoopTarget target) const {
     if (!loaded()) return nullptr;
@@ -1289,8 +1458,9 @@ std::vector<LoopStep> build_loop_schedule(int64_t n_layers, int64_t qsa_interval
     }
 
     const LoopAdapter& la = g_pub;
+    const LoopSchedule& ls = g_sched;
     std::vector<LoopStep> out;
-    if (!la.loaded() || bypass) {
+    if ((!la.loaded() && !ls.active) || bypass) {
         out.reserve((size_t) (layer_hi - layer_lo));
         for (int64_t l = layer_lo; l < layer_hi; ++l) {
             LoopStep s;
@@ -1300,7 +1470,40 @@ std::vector<LoopStep> build_loop_schedule(int64_t n_layers, int64_t qsa_interval
             s.qsa_slot = base_qsa[(size_t) l];
             s.materialize_after = (l == n_layers - 1) || (l == layer_hi - 1 && layer_hi < n_layers);
             s.pending_before = (l > layer_lo);
+            s.first_visit = true;
+            s.commit_state = true;
+            s.damp_alpha = 1.0f;
             out.push_back(s);
+        }
+        return out;
+    }
+
+    if (ls.active && !la.loaded()) {
+        out.reserve(ls.raw.size());
+        std::vector<int> first_idx((size_t) n_layers, -1);
+        std::vector<int> last_idx((size_t) n_layers, -1);
+        for (const auto& rs : ls.raw) {
+            const int64_t l = rs.layer;
+            if (l < layer_lo || l >= layer_hi) continue;
+            LoopStep s;
+            s.layer = l;
+            s.pass = 0;
+            s.core_step = -1;
+            s.gdn_slot = base_gdn[(size_t) l];
+            s.qsa_slot = base_qsa[(size_t) l];
+            s.damp_alpha = rs.damp_alpha;
+            const int idx = (int) out.size();
+            if (first_idx[(size_t) l] < 0) first_idx[(size_t) l] = idx;
+            last_idx[(size_t) l] = idx;
+            out.push_back(s);
+        }
+        for (size_t idx = 0; idx < out.size(); ++idx) {
+            LoopStep& cur = out[idx];
+            cur.first_visit = ((int) idx == first_idx[(size_t) cur.layer]);
+            cur.commit_state = ((int) idx == last_idx[(size_t) cur.layer]);
+            const bool next_damps = (idx + 1 < out.size()) && (out[idx + 1].damp_alpha < 1.0f);
+            cur.materialize_after = (idx + 1 == out.size()) || (cur.damp_alpha < 1.0f) || next_damps;
+            cur.pending_before = (idx > 0) && !out[idx - 1].materialize_after;
         }
         return out;
     }
@@ -1719,6 +1922,12 @@ void loop_cd_hidden_per_tok(const float* m_cur, const float* m_ref, float* R_out
     loop_cd_hidden_per_tok_kernel<<<dim3((unsigned) la.hc, (unsigned) n_tok), 256, 0,
                                     static_cast<cudaStream_t>(stream)>>>(m_cur, m_ref, R_out, omega_per_tok,
                                                                          (int) la.n_embd, (int) la.hc);
+}
+
+void loop_blend_residual(float* R_cur, const float* R_in, float alpha, int64_t n_floats, void* stream) {
+    if (R_cur == nullptr || R_in == nullptr || n_floats <= 0 || alpha >= 1.0f) return;
+    const unsigned blocks = (unsigned) ((n_floats + 255) / 256);
+    loop_blend_residual_kernel<<<blocks, 256, 0, static_cast<cudaStream_t>(stream)>>>(R_cur, R_in, alpha, n_floats);
 }
 
 }  // namespace strata::kernels

@@ -1638,8 +1638,10 @@ struct Prefill::Impl {
     // chunk buffers
     float *emb = nullptr, *R = nullptr, *xn = nullptr, *lo = nullptr, *gated = nullptr, *inj = nullptr, *inj_next = nullptr;
 #ifdef STRATA_WITH_LOOP
-    float *R_anchor = nullptr, *R_mprev = nullptr, *R_m0 = nullptr;   // Looped adapter residual checkpoints
+    float *R_anchor = nullptr, *R_mprev = nullptr, *R_m0 = nullptr;   // Looped adapter residual checkpoints (R_mprev reused for --loop-damp)
     float *cd_omega = nullptr;                                         // Looped adapter per-token LoopCD omega [T]
+    float *loop_gdn_scratch = nullptr;                                 // Schedule-loop single-layer ephemeral GDN state + conv
+    float *loop_idx_tail_scratch = nullptr;                            // Schedule-loop QSA pre-chunk indexer tail snapshots
 #endif
     float* grs = nullptr;                    // F-1: the hyper-connection read's row scales (T x 4)
     uint16_t *xn16 = nullptr, *lo16 = nullptr;
@@ -3005,13 +3007,21 @@ bool Prefill::carve(size_t T, void* alloc) {
     bool ok = true;
     m.emb = o.take<float>(T * N, ok); m.R = o.take<float>(T * D, ok);
 #ifdef STRATA_WITH_LOOP
+    m.R_anchor = m.R_mprev = m.R_m0 = m.cd_omega = nullptr;
+    m.loop_gdn_scratch = m.loop_idx_tail_scratch = nullptr;
     if (strata::kernels::loop_adapter().loaded()) {
         m.R_anchor = o.take<float>(T * D, ok);
         m.R_mprev = o.take<float>(T * D, ok);
         m.R_m0 = o.take<float>(T * D, ok);
         m.cd_omega = o.take<float>(T, ok);
-    } else {
-        m.R_anchor = m.R_mprev = m.R_m0 = m.cd_omega = nullptr;
+    } else if (strata::kernels::loop_schedule_active()) {
+        const size_t gdn_sf = (size_t) g.ssm_state_size * (size_t) g.ssm_v_heads * (size_t) g.ssm_state_size +
+                              (size_t) g.ssm_conv_channels * (size_t) (g.ssm_d_conv - 1);
+        const strata::kernels::QsaShapes qs_s = core::qsa_shapes(g);
+        const size_t qsa_tf = (size_t) std::max<int64_t>(1, g.n_qsa_layers()) * (size_t) (qs_s.idx_block - 1) * (size_t) g.idx_key_dim;
+        m.loop_gdn_scratch = o.take<float>(gdn_sf, ok);
+        m.loop_idx_tail_scratch = o.take<float>(qsa_tf, ok);
+        if (strata::kernels::loop_schedule_has_damp()) m.R_mprev = o.take<float>(T * D, ok);
     }
 #endif
     m.xn = gr_unfused() ? o.take<float>(T * D, ok) : nullptr;   // F-1: not needed (gr_mix_r reads R)
@@ -4007,6 +4017,14 @@ uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::Se
         f(T * N); f(T * D);
 #ifdef STRATA_WITH_LOOP
         if (strata::kernels::loop_adapter().loaded()) { f(T * D); f(T * D); f(T * D); f(T); }
+        else if (strata::kernels::loop_schedule_active()) {
+            const size_t gdn_sf = (size_t) g.ssm_state_size * (size_t) g.ssm_v_heads * (size_t) g.ssm_state_size +
+                                  (size_t) g.ssm_conv_channels * (size_t) (g.ssm_d_conv - 1);
+            const strata::kernels::QsaShapes qs_s = core::qsa_shapes(g);
+            const size_t qsa_tf = (size_t) std::max<int64_t>(1, g.n_qsa_layers()) * (size_t) (qs_s.idx_block - 1) * (size_t) g.idx_key_dim;
+            f(gdn_sf); f(qsa_tf);
+            if (strata::kernels::loop_schedule_has_damp()) f(T * D);
+        }
 #endif
         if (gr_unfused()) f(T * D);
         f(T * HC);
@@ -4014,6 +4032,14 @@ uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::Se
 #ifdef STRATA_WITH_LOOP
         f(T * N); f(T * D);
         if (strata::kernels::loop_adapter().loaded()) { f(T * D); f(T * D); f(T * D); f(T); }
+        else if (strata::kernels::loop_schedule_active()) {
+            const size_t gdn_sf = (size_t) g.ssm_state_size * (size_t) g.ssm_v_heads * (size_t) g.ssm_state_size +
+                                  (size_t) g.ssm_conv_channels * (size_t) (g.ssm_d_conv - 1);
+            const strata::kernels::QsaShapes qs_s = core::qsa_shapes(g);
+            const size_t qsa_tf = (size_t) std::max<int64_t>(1, g.n_qsa_layers()) * (size_t) (qs_s.idx_block - 1) * (size_t) g.idx_key_dim;
+            f(gdn_sf); f(qsa_tf);
+            if (strata::kernels::loop_schedule_has_damp()) f(T * D);
+        }
         f(T * D);
 #else
         f(T * N); f(T * D); f(T * D);
@@ -4685,6 +4711,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #ifdef STRATA_WITH_LOOP
     const auto& la_pf = strata::kernels::loop_adapter();
     const bool loop_on = la_pf.loaded() && !loop_bypass_;
+    const bool sched_on = strata::kernels::loop_schedule_active() && !loop_bypass_;
+    const bool any_loop = loop_on || sched_on;
     const float eff_cd_omega = loop_on ? (loop_req_set_ ? loop_cd_omega_ : la_pf.cd_omega) : 0.0f;
     const bool eff_cd_thinking = loop_req_set_ ? loop_cd_thinking_ : la_pf.cd_thinking;
     std::vector<float> cd_omega_host;
@@ -4948,7 +4976,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         int64_t kv_pending = -1;
         auto kv_prefetch_after = [&](int64_t layer, int64_t ordinal) -> bool {
 #ifdef STRATA_WITH_LOOP
-            if (!kv_prefetch || p0 <= 0 || loop_on) return true;
+            if (!kv_prefetch || p0 <= 0 || any_loop) return true;
 #else
             if (!kv_prefetch || p0 <= 0) return true;
 #endif
@@ -5428,7 +5456,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             // STRATA_KVA: `kva_layer` means this layer's output has no consumer left for this chunk, so only its
             // state advances; `kva_subst` means the block input itself is replayed from a capture (oracle mode).
 #ifdef STRATA_WITH_LOOP
-            const bool kva_layer = kva_approx && !loop_on && l >= kva_split &&
+            const bool kva_layer = kva_approx && !any_loop && l >= kva_split &&
 #else
             const bool kva_layer = kva_approx && l >= kva_split &&
 #endif
@@ -5440,8 +5468,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             const bool kva_state_only = kva_layer && !kva_moe_only;
             const bool kva_subst = kva_layer && kva.mode == KvaConfig::Mode::Oracle;
 #ifdef STRATA_WITH_LOOP
-            const bool kva_cap_layer = !loop_on && kva.capture && LB == 0 && (LE < 0 || LE == g.n_layers) && l >= kva_split;
-            if (pass == 0 && l == std::max<int64_t>(LB, 1)) {   // the PLE rows, read from layer 1 on (a wait for the SSD read of the first chunk lands on "ple")
+            const bool kva_cap_layer = !any_loop && kva.capture && LB == 0 && (LE < 0 || LE == g.n_layers) && l >= kva_split;
+            if (stp.first_visit && pass == 0 && l == std::max<int64_t>(LB, 1)) {   // the PLE rows, read from layer 1 on (a wait for the SSD read of the first chunk lands on "ple")
 #else
             const bool kva_cap_layer = kva.capture && LB == 0 && (LE < 0 || LE == g.n_layers) && l >= kva_split;
             if (l == std::max<int64_t>(LB, 1)) {   // the PLE rows, read from layer 1 on (a wait for the SSD read of the first chunk lands on "ple")
@@ -5451,7 +5479,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             }
             // ---- the PLE block at layer 1, token by token (its conv reads the previous tokens' rows)
 #ifdef STRATA_WITH_LOOP
-            if (l == 1 && pass == 0 && ple_on && ple_batch) {
+            if (l == 1 && stp.first_visit && pass == 0 && ple_on && ple_batch) {
 #else
             if (l == 1 && ple_on && ple_batch) {
 #endif
@@ -5494,7 +5522,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 }
                 stats_.ms_ple += ms_since(tp);
 #ifdef STRATA_WITH_LOOP
-            } else if (l == 1 && pass == 0 && ple_on) {
+            } else if (l == 1 && stp.first_visit && pass == 0 && ple_on) {
 #else
             } else if (l == 1 && ple_on) {
 #endif
@@ -5533,6 +5561,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 strata::kernels::loop_cross_pass_mixer(m.R, m.R_mprev, m.R, pass - 1, stp.core_step, (int) T, m.cs);
                 normed = false;
                 inj_ready = false;
+            }
+            if (sched_on && stp.damp_alpha < 1.0f && m.R_mprev != nullptr) {
+                cudaMemcpyAsync(m.R_mprev, m.R, (size_t) T * D * sizeof(float), cudaMemcpyDeviceToDevice, m.cs);
             }
 #endif
             for (int half = 0; half < 2; ++half) {
@@ -5709,7 +5740,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #ifdef STRATA_WITH_LOOP
                     const int64_t gi = stp.gdn_slot;
                     ss.flush_gdn_deferred_layer(gi, cs);
-                    float* state = ss.gdn_state + (size_t) (gi - ss.gdn_ord0) * gdn_floats;
+                    float* persist_state = ss.gdn_state + (size_t) (gi - ss.gdn_ord0) * gdn_floats;
+                    float* state = persist_state;
+                    if (sched_on && !stp.commit_state) {
+                        cudaMemcpyAsync(m.loop_gdn_scratch, persist_state, gdn_floats * sizeof(float),
+                                        cudaMemcpyDeviceToDevice, m.cs);
+                        state = m.loop_gdn_scratch;
+                    }
 #else
                     ss.flush_gdn_deferred_layer(gdn_index, cs);
                     float* state = ss.gdn_state + (size_t) (gdn_index - ss.gdn_ord0) * gdn_floats;
@@ -5785,6 +5822,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #ifdef STRATA_WITH_LOOP
                     const int64_t qi = stp.qsa_slot;
                     const core::QsaState& st = ss.qsa_states[qi];
+                    const int64_t idx_ts = (s.idx_block - 1) * g.idx_key_dim;
+                    if (sched_on && stp.first_visit && !stp.commit_state) {
+                        cudaMemcpyAsync(m.loop_idx_tail_scratch + (size_t) (qi - ss.qsa_ord0) * (size_t) idx_ts,
+                                        st.idx_tail, (size_t) idx_ts * sizeof(float), cudaMemcpyDeviceToDevice, m.cs);
+                    }
 #else
                     const core::QsaState& st = ss.qsa_states[qsa_index];
 #endif
@@ -6153,8 +6195,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err, 0, ld_a)) return false;
 #ifdef STRATA_WITH_LOOP
                     if (loop_on) strata::kernels::loop_lora_add_f16(m.attn_h, (int) (ld_a ? ld_a : kQW), m.bo, (int) N, pass, l, strata::kernels::LoopTarget::kQsaO, (int) T, m.cs);
-#endif
+                    if (sched_on && !stp.commit_state) {
+                        cudaMemcpyAsync(st.idx_tail,
+                                        m.loop_idx_tail_scratch + (size_t) (qi - ss.qsa_ord0) * (size_t) idx_ts,
+                                        (size_t) idx_ts * sizeof(float), cudaMemcpyDeviceToDevice, m.cs);
+                    }
+                    if (stp.commit_state) ++qsa_index;
+#else
                     ++qsa_index;
+#endif
                     if (!kv_prefetch_after(l + 1, qsa_index)) return false;
                 } else {
                     // ======================= MoE =======================
@@ -8533,7 +8582,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #ifdef STRATA_WITH_LOOP
                         const bool next_ex_m = (sidx + 1 < loop_plan.size());
                         const int64_t nl_m = next_ex_m ? loop_plan[sidx + 1].layer : LE;
-                        const bool loop_mat_m = loop_on && stp.materialize_after;
+                        const bool loop_mat_m = any_loop && stp.materialize_after;
                         const bool dual_coda_m = loop_on && strata::kernels::loop_adapter().dual_coda;
 #else
                         const bool next_ex_m = (l + 1 < LE);
@@ -8627,20 +8676,21 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #endif
                 const bool steered = half == 1 && strata::kernels::cvec().covers(l);
 #ifdef STRATA_WITH_LOOP
-                const bool loop_mat = half == 1 && loop_on && stp.materialize_after;
+                const bool loop_mat = half == 1 && any_loop && stp.materialize_after;
+                const bool next_is_ple = half == 1 && next_exists && nl == 1 && ple_on && loop_plan[sidx + 1].first_visit;
 #endif
                 const float *cv_dir = nullptr, *cv_s = nullptr;
                 const int* cv_on = nullptr;
 #ifdef STRATA_WITH_LOOP
                 const bool cv_fused = steered && !loop_mat && cvec_fuse() && !gr_unfused() && next_exists &&
-                                      !(nl == 1 && ple_on) &&
+                                      !next_is_ple &&
 #else
                 const bool cv_fused = steered && cvec_fuse() && !gr_unfused() && nl < LE && !(nl == 1 && ple_on) &&
 #endif
                                       strata::kernels::cvec().n_embd == N && strata::kernels::cvec().hc == HC &&
                                       strata::kernels::cvec_tables(&cv_dir, &cv_s, &cv_on);
 #ifdef STRATA_WITH_LOOP
-                const bool fuse = !gr_unfused() && !loop_mat && next_exists && !(half == 1 && nl == 1 && ple_on) && (!steered || cv_fused);
+                const bool fuse = !gr_unfused() && !loop_mat && next_exists && !next_is_ple && (!steered || cv_fused);
 #else
                 const bool fuse = !gr_unfused() && nl < LE && !(half == 1 && nl == 1 && ple_on) && (!steered || cv_fused);
 #endif
@@ -8750,6 +8800,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             strata::kernels::loop_cd_hidden_per_tok(m.R, m.R_m0, m.R, m.cd_omega, (int) T, m.cs);
                         }
                         cudaMemcpyAsync(m.R_mprev, m.R, (size_t) T * D * sizeof(float), cudaMemcpyDeviceToDevice, m.cs);
+                    }
+                    if (sched_on && stp.damp_alpha < 1.0f && m.R_mprev != nullptr) {
+                        strata::kernels::loop_blend_residual(m.R, m.R_mprev, stp.damp_alpha, T * D, m.cs);
                     }
                 }
 #endif
@@ -10708,8 +10761,7 @@ void Prefill::set_cyclic(const std::vector<Prefill*>& paths, const std::vector<i
 }
 
 void Prefill::set_loop_request(int passes, float cd_omega, bool cd_thinking, bool in_thinking) {
-    const auto& la = strata::kernels::loop_adapter();
-    const bool bypass = la.loaded() && passes == 1;
+    const bool bypass = strata::kernels::loop_any_active() && passes == 1;
     auto apply = [&](Prefill* p) {
         if (p == nullptr) return;
         p->loop_req_set_ = true;
@@ -10929,7 +10981,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
     // layer-major prefill: STRATA_PREFILL_LAYER_MAJOR=1 / 0 win; unset, it is off everywhere (sm120_series.hpp prefill_layer_major_default: a layer split
     // reads 32K prompts 37-55% sooner chunk-major, owner's yes 2026-11-02; the single-card small-cache rule sets the variable itself)
 #ifdef STRATA_WITH_LOOP
-    if (hand_in_ == nullptr && impl_ && !strata::kernels::loop_adapter().loaded() &&
+    if (hand_in_ == nullptr && impl_ && !strata::kernels::loop_any_active() &&
 #else
     if (hand_in_ == nullptr && impl_ &&
 #endif

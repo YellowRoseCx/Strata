@@ -1257,6 +1257,8 @@ struct Options {
     bool loop_cd_thinking = false;         ///< --loop-cd-thinking (gate LoopCD-Hidden to active <think>...</think> spans)
     int32_t loop_cd_think_start = 248068;  ///< --loop-cd-think-ids START END (<think>, default Qwen3.8-Flash-Next)
     int32_t loop_cd_think_end = 248069;    ///< --loop-cd-think-ids START END (</think>, default Qwen3.8-Flash-Next)
+    std::string loop_schedule;             ///< --loop-schedule SPEC (or STRATA_LOOP_SCHEDULE): adapter-free schedule e.g. 0-15,16-23,22-16,17-23,24-39
+    float loop_damp = 1.0f;                ///< --loop-damp ALPHA (or STRATA_LOOP_DAMP): residual blend on repeat visits in (0, 1]
 #endif
 };
 
@@ -1448,6 +1450,9 @@ void usage() {
                  "  --loop-cd-omega F    optional ratio-preserving LoopCD-Hidden weight after final pass (default 0.0)\n"
                  "  --loop-cd-thinking   opt-in: gate LoopCD-Hidden to active <think>...</think> spans only\n"
                  "  --loop-cd-think-ids START END  <think> and </think> token IDs (default 248068 248069; implies --loop-cd-thinking)\n"
+                 "  --loop-schedule SPEC  adapter-free layer execution schedule (or STRATA_LOOP_SCHEDULE): comma-separated A or A-B\n"
+                 "                        ascending/descending ranges with optional @ALPHA damping, e.g. 0-15,16-23,22-16,17-23,24-39\n"
+                 "  --loop-damp ALPHA     default residual blend alpha in (0, 1] on repeat visits in --loop-schedule (default 1.0)\n"
 #endif
                  "  --no-token-graph     A/B: two graphs per layer (the host launches each) instead of one per token\n"
                  "  --no-fused-gr        A/B: the six-kernel hyper-connection read and a separate write (native)\n"
@@ -4437,6 +4442,8 @@ int main(int argc, char** argv) {
             o.loop_cd_think_end = (int32_t) std::atoi(next("--loop-cd-think-ids"));
             o.loop_cd_thinking = true;
         }
+        else if (a == "--loop-schedule") o.loop_schedule = next("--loop-schedule");
+        else if (a == "--loop-damp") o.loop_damp = std::strtof(next("--loop-damp"), nullptr);
 #endif
         else if (a == "--no-spec-split") o.spec_split = false;
         else if (a == "--eos-ids") {
@@ -5521,10 +5528,18 @@ int main(int argc, char** argv) {
         }
     }
 #ifdef STRATA_WITH_LOOP
-    // --loop-adapter: the batched GDN commit is off (each extra pass replays its own states), so a window cannot be wider than
-    // kVerifyMaxT rows: the 12-token lookup default is clamped instead of ending the engine on the first request.
-    if (!o.loop_adapter.empty() && o.lookup_max_t > (int) strata::kernels::kVerifyMaxT) {
-        std::fprintf(stderr, "strata generate: --loop-adapter: --lookup-max-t %d is clamped to %d (no batched GDN commit under the loop)\n",
+    if (o.loop_schedule.empty()) {
+        if (const char* ls_env = std::getenv("STRATA_LOOP_SCHEDULE"); ls_env != nullptr && ls_env[0] != '\0')
+            o.loop_schedule = ls_env;
+    }
+    if (o.loop_damp == 1.0f) {
+        if (const char* ld_env = std::getenv("STRATA_LOOP_DAMP"); ld_env != nullptr && ld_env[0] != '\0')
+            o.loop_damp = std::strtof(ld_env, nullptr);
+    }
+    // --loop-adapter / --loop-schedule: clamp lookup window to kVerifyMaxT rows.
+    if ((!o.loop_adapter.empty() || !o.loop_schedule.empty()) && o.lookup_max_t > (int) strata::kernels::kVerifyMaxT) {
+        std::fprintf(stderr, "strata generate: %s: --lookup-max-t %d is clamped to %d\n",
+                     !o.loop_adapter.empty() ? "--loop-adapter" : "--loop-schedule",
                      o.lookup_max_t, (int) strata::kernels::kVerifyMaxT);
         o.lookup_max_t = (int) strata::kernels::kVerifyMaxT;
     }
@@ -6320,6 +6335,10 @@ int main(int argc, char** argv) {
     // Dynamic drafter VRAM reserve: Q2_0 S2 stays at kDrafterMib (1000 MiB); larger native packs (e.g. Q4_0 / IQ4_NL:
     // ~1675 MiB) scale up by their extra expert bytes so layer-split sizing keeps accurate VRAM headroom.
 #ifdef STRATA_WITH_LOOP
+    if (!o.loop_adapter.empty() && !o.loop_schedule.empty()) {
+        std::fprintf(stderr, "strata generate: --loop-adapter and --loop-schedule cannot be combined\n");
+        return 2;
+    }
     if (!o.loop_adapter.empty()) {
         if (o.batch > 0) {
             std::fprintf(stderr, "strata generate: --loop-adapter does not support --batch > 0 yet\n");
@@ -6336,6 +6355,26 @@ int main(int argc, char** argv) {
         }
         std::fprintf(stderr, "strata generate: loop adapter loaded (%s) from %s\n", loop_sum.c_str(),
                      o.loop_adapter.c_str());
+    } else if (!o.loop_schedule.empty()) {
+        if (o.batch > 0) {
+            std::fprintf(stderr, "strata generate: --loop-schedule does not support --batch > 0 yet\n");
+            return 2;
+        }
+        if (multi_gpu || !o.layer_split.empty()) {
+            std::fprintf(stderr, "strata generate: --loop-schedule currently supports single-GPU execution only\n");
+            return 2;
+        }
+        std::string sched_sum, sched_err;
+        if (!strata::kernels::loop_schedule_set(o.loop_schedule, o.loop_damp, g.n_layers, sched_sum, sched_err)) {
+            std::fprintf(stderr, "strata generate: %s\n", sched_err.c_str());
+            return 2;
+        }
+        std::fprintf(stderr, "strata generate: loop schedule loaded (%s) [%s]\n", sched_sum.c_str(),
+                     o.loop_schedule.c_str());
+        if (strata::kernels::loop_schedule_active() && !o.serve && o.spec < 2) {
+            o.spec = 2;   // route single-token decode (T=1) through Verifier so --spec 0 uses the exact same schedule
+            std::fprintf(stderr, "strata generate: --loop-schedule: routing unspeculated CLI decode through Verifier (T=1)\n");
+        }
     }
 #endif
     const int64_t mtp_drafter_mib =
@@ -7184,7 +7223,7 @@ int main(int argc, char** argv) {
                         : o.peer_device >= 1 ? "not with --peer-device"
                         : helpers ? "not with the helper caches (--expert-cache-device1..3, --remote-expert-opt)"
 #ifdef STRATA_WITH_LOOP
-                        : strata::kernels::loop_adapter().loaded() ? "not with --loop-adapter (a cut inside the recurrent core visits the stages in turn)"
+                        : strata::kernels::loop_any_active() ? "not with --loop-adapter / --loop-schedule"
 #endif
                         : nullptr;
         if (off != nullptr) {
@@ -15036,7 +15075,8 @@ int main(int argc, char** argv) {
         bool cvec_cached = true;   // the control vector's state the live session and the checkpoints were read with
 #ifdef STRATA_WITH_LOOP
         uint64_t loop_key_cached = strata::kernels::loop_cache_key(
-            strata::kernels::loop_adapter().num_passes, strata::kernels::loop_adapter().cd_omega,
+            strata::kernels::loop_schedule_active() ? 2 : strata::kernels::loop_adapter().num_passes,
+            strata::kernels::loop_adapter().cd_omega,
             strata::kernels::loop_adapter().cd_thinking);   // looped execution mode the live session and checkpoints were read with
 #endif
         // without --mtp the conversation cache stays on: a parked image carries the draft layer's K/V only when there is one
@@ -15227,6 +15267,11 @@ int main(int argc, char** argv) {
                     c.switches.push_back({"loop_passes", lad.num_passes});
                     c.switches.push_back({"loop_core_start", lad.core_start});
                     c.switches.push_back({"loop_core_end", lad.core_end});
+                } else if (strata::kernels::loop_schedule_active()) {
+                    const auto& ls = strata::kernels::loop_schedule();
+                    c.switches.push_back({"loop_schedule_steps", (int64_t) ls.raw.size()});
+                    c.switches.push_back({"loop_schedule_hash_lo", (int64_t) (uint32_t) ls.hash});
+                    c.switches.push_back({"loop_schedule_hash_hi", (int64_t) (uint32_t) (ls.hash >> 32)});
                 }
 #endif
                 config_fp = strata::core::session_config_fingerprint(c);
@@ -17634,6 +17679,12 @@ int main(int argc, char** argv) {
                 char lbuf[160];
                 std::snprintf(lbuf, sizeof lbuf, " loop_passes=%d loop_cd_omega=%g loop_cd_thinking=%d",
                               lad.num_passes, (double) lad.cd_omega, lad.cd_thinking ? 1 : 0);
+                loop_info_s = lbuf;
+            } else if (strata::kernels::loop_schedule_active()) {
+                const auto& ls = strata::kernels::loop_schedule();
+                char lbuf[160];
+                std::snprintf(lbuf, sizeof lbuf, " loop_passes=2 loop_schedule=1 loop_steps=%zu loop_damp=%g",
+                              ls.raw.size(), (double) ls.default_damp);
                 loop_info_s = lbuf;
             }
 #endif
@@ -20704,7 +20755,8 @@ int main(int argc, char** argv) {
             //   loop_cd_omega=F: per-request LoopCD-Hidden extrapolation weight (0.0 disables)
             //   loop_cd_thinking=0|1: per-request <think>-only LoopCD-Hidden gating toggle
             const auto& req_la = strata::kernels::loop_adapter();
-            int req_loop_passes = req_la.loaded() ? req_la.num_passes : 1;
+            const bool req_sched = strata::kernels::loop_schedule_active();
+            int req_loop_passes = req_la.loaded() ? req_la.num_passes : (req_sched ? 2 : 1);
             bool req_loop_passes_set = false;
             float req_loop_cd_omega = req_la.loaded() ? req_la.cd_omega : 0.0f;
             bool req_loop_cd_thinking = req_la.loaded() ? req_la.cd_thinking : false;
@@ -20824,13 +20876,17 @@ int main(int argc, char** argv) {
             strata::prefill::Prefill::set_pipe_request(req_pipe);   // every request sets it: none carries over
 #ifdef STRATA_WITH_LOOP
             if (req_loop_passes_set) {
-                if (!req_la.loaded()) {
+                if (!req_la.loaded() && !req_sched) {
                     if (req_loop_passes != 1) {
-                        std::printf("ERR loop_passes: engine was started without --loop-adapter (only 1 is valid, got %d)\n",
+                        std::printf("ERR loop_passes: engine was started without --loop-adapter / --loop-schedule (only 1 is valid, got %d)\n",
                                     req_loop_passes);
                         continue;
                     }
-                } else if (req_loop_passes != 1 && req_loop_passes != req_la.num_passes) {
+                } else if (req_sched && req_loop_passes != 1 && req_loop_passes != 2) {
+                    std::printf("ERR loop_passes: expected 1 (stock bypass) or 2 (active --loop-schedule), got %d\n",
+                                req_loop_passes);
+                    continue;
+                } else if (req_la.loaded() && req_loop_passes != 1 && req_loop_passes != req_la.num_passes) {
                     std::printf("ERR loop_passes: expected 1 (stock single-pass) or %d (loaded --loop-passes), got %d\n",
                                 req_la.num_passes, req_loop_passes);
                     continue;
@@ -26843,7 +26899,12 @@ int main(int argc, char** argv) {
                 }
             }
             const bool ple_tree_ok = !ss.ple.ready() || ((ss.ple.w.key_bf16 != nullptr || ss.ple.w.key_native_data != nullptr) && ss.ple.w.value_bf16 != nullptr);
-            if (ureq > 0 && use_df2 && !multi_gpu && ple_tree_ok && o.greedy && o.spec_corrupt <= 0 && follow.empty() && o.spec_oracle.empty()) {
+#ifdef STRATA_WITH_LOOP
+            const bool sched_blocks_tree = strata::kernels::loop_schedule_active();
+#else
+            const bool sched_blocks_tree = false;
+#endif
+            if (ureq > 0 && use_df2 && !multi_gpu && ple_tree_ok && !sched_blocks_tree && o.greedy && o.spec_corrupt <= 0 && follow.empty() && o.spec_oracle.empty()) {
                 ubtree_mode = ureq;
                 const bool use_sink = (ureq != 3);
                 if (ureq == 4) ver.set_tree_seq_gdn(true);
