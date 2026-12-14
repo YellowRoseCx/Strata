@@ -4026,7 +4026,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                 cudaMemcpyDeviceToDevice, cs);
             }
             if (damp_here) {
-                loop_blend_residual(Rt(tb), R_mprev_ + (size_t) tb * HC * N, stp.damp_alpha, (int64_t) n * HC * N, cs);
+                loop_blend_residual(Rt(tb), R_mprev_ + (size_t) tb * HC * N, stp.damp_alpha, n, HC * N, cs);
             }
             if ((cd_here || damp_here) && tap_here) tap_materialized();
         };

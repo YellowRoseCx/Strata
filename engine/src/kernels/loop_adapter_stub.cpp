@@ -18,7 +18,7 @@ const LoopSchedule& loop_schedule() {
     return none;
 }
 
-bool loop_schedule_set(const std::string&, float, int64_t, std::string&, std::string& err) {
+bool loop_schedule_set(const std::string&, float, int64_t, std::string&, std::string& err, float) {
     err = "loop_schedule: --loop-schedule is only supported on CUDA/HIP builds";
     return false;
 }
@@ -93,7 +93,7 @@ void loop_cd_hidden_per_tok(const float*, const float*, float*, const float*, in
     throw std::runtime_error("loop_cd_hidden_per_tok: --loop-adapter is only supported on CUDA/HIP builds");
 }
 
-void loop_blend_residual(float*, const float*, float, int64_t, void*) {
+void loop_blend_residual(float*, const float*, float, int, int64_t, void*) {
     throw std::runtime_error("loop_blend_residual: --loop-schedule is only supported on CUDA/HIP builds");
 }
 

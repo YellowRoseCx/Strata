@@ -1079,6 +1079,49 @@ __global__ void loop_blend_residual_kernel(float* __restrict__ R_cur, const floa
     }
 }
 
+__global__ void loop_blend_residual_trust_kernel(float* __restrict__ R_cur, const float* __restrict__ R_in,
+                                                 float alpha, float trust_k, int64_t row_floats) {
+    const int tok = (int) blockIdx.x;
+    const int tid = (int) threadIdx.x;
+    float* __restrict__ rc = R_cur + (int64_t) tok * row_floats;
+    const float* __restrict__ ri = R_in + (int64_t) tok * row_floats;
+
+    float s_diff = 0.0f;
+    float s_in = 0.0f;
+    for (int64_t i = tid; i < row_floats; i += (int64_t) blockDim.x) {
+        const float v_in = ri[i];
+        const float d = rc[i] - v_in;
+        s_diff += d * d;
+        s_in += v_in * v_in;
+    }
+
+    __shared__ float sm_diff[256];
+    __shared__ float sm_in[256];
+    sm_diff[tid] = s_diff;
+    sm_in[tid] = s_in;
+    __syncthreads();
+    for (int stride = 128; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            sm_diff[tid] += sm_diff[tid + stride];
+            sm_in[tid] += sm_in[tid + stride];
+        }
+        __syncthreads();
+    }
+
+    __shared__ float s_alpha_eff;
+    if (tid == 0) {
+        const float delta = sqrtf(sm_diff[0]) / (sqrtf(sm_in[0]) + 1e-6f);
+        s_alpha_eff = alpha / (1.0f + trust_k * delta);
+    }
+    __syncthreads();
+
+    const float a_eff = s_alpha_eff;
+    const float one_minus = 1.0f - a_eff;
+    for (int64_t i = tid; i < row_floats; i += (int64_t) blockDim.x) {
+        rc[i] = a_eff * rc[i] + one_minus * ri[i];
+    }
+}
+
 bool parse_i64_strict(const std::string& s, int64_t& out) {
     if (s.empty()) return false;
     char* ep = nullptr;
@@ -1113,7 +1156,7 @@ const LoopSchedule& loop_schedule() { return g_sched; }
 void loop_schedule_clear() { g_sched = LoopSchedule{}; }
 
 bool loop_schedule_set(const std::string& spec, float default_damp, int64_t n_layers, std::string& summary,
-                       std::string& err) {
+                       std::string& err, float trust_k) {
     loop_schedule_clear();
     if (n_layers <= 0) {
         err = "loop_schedule: invalid model layer count";
@@ -1121,6 +1164,10 @@ bool loop_schedule_set(const std::string& spec, float default_damp, int64_t n_la
     }
     if (!std::isfinite(default_damp) || default_damp <= 0.0f || default_damp > 1.0f) {
         err = "loop_schedule: --loop-damp must be in (0, 1] (got " + std::to_string(default_damp) + ")";
+        return false;
+    }
+    if (!std::isfinite(trust_k) || trust_k < 0.0f) {
+        err = "loop_schedule: --loop-trust must be >= 0 (got " + std::to_string(trust_k) + ")";
         return false;
     }
     const std::string cleaned = trim_ws(spec);
@@ -1218,6 +1265,13 @@ bool loop_schedule_set(const std::string& spec, float default_damp, int64_t n_la
         mix((uint64_t) abits);
     }
 
+    if (trust_k > 0.0f && has_damp) {
+        uint32_t kbits = 0;
+        std::memcpy(&kbits, &trust_k, sizeof kbits);
+        mix(0x5452555354ull);
+        mix((uint64_t) kbits);
+    }
+
     if (is_identity) {
         summary = "identity (0-" + std::to_string(n_layers - 1) + ", " + std::to_string(n_layers) +
                   " steps; stock fast path)";
@@ -1227,6 +1281,7 @@ bool loop_schedule_set(const std::string& spec, float default_damp, int64_t n_la
     g_sched.active = true;
     g_sched.has_damp = has_damp;
     g_sched.default_damp = default_damp;
+    g_sched.trust_k = trust_k;
     g_sched.spec = cleaned;
     g_sched.hash = h < 2 ? h + 2 : h;
     g_sched.raw = std::move(raw);
@@ -1234,9 +1289,9 @@ bool loop_schedule_set(const std::string& spec, float default_damp, int64_t n_la
     int max_visits = 0;
     for (int c : counts) max_visits = std::max(max_visits, c);
     char buf[256];
-    std::snprintf(buf, sizeof buf, "%zu steps (+%lld extra over %lld layers, max %dx/layer, %d reverse edges, damp=%s)",
+    std::snprintf(buf, sizeof buf, "%zu steps (+%lld extra over %lld layers, max %dx/layer, %d reverse edges, damp=%s, trust=%g)",
                   g_sched.raw.size(), (long long) g_sched.raw.size() - (long long) n_layers, (long long) n_layers,
-                  max_visits, backward_edges, has_damp ? "on" : "off");
+                  max_visits, backward_edges, has_damp ? "on" : "off", (double) trust_k);
     summary = buf;
     return true;
 }
@@ -1924,8 +1979,14 @@ void loop_cd_hidden_per_tok(const float* m_cur, const float* m_ref, float* R_out
                                                                          (int) la.n_embd, (int) la.hc);
 }
 
-void loop_blend_residual(float* R_cur, const float* R_in, float alpha, int64_t n_floats, void* stream) {
-    if (R_cur == nullptr || R_in == nullptr || n_floats <= 0 || alpha >= 1.0f) return;
+void loop_blend_residual(float* R_cur, const float* R_in, float alpha, int n_tok, int64_t row_floats, void* stream) {
+    if (R_cur == nullptr || R_in == nullptr || n_tok <= 0 || row_floats <= 0 || alpha >= 1.0f) return;
+    if (g_sched.trust_k > 0.0f) {
+        loop_blend_residual_trust_kernel<<<(unsigned) n_tok, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+            R_cur, R_in, alpha, g_sched.trust_k, row_floats);
+        return;
+    }
+    const int64_t n_floats = (int64_t) n_tok * row_floats;
     const unsigned blocks = (unsigned) ((n_floats + 255) / 256);
     loop_blend_residual_kernel<<<blocks, 256, 0, static_cast<cudaStream_t>(stream)>>>(R_cur, R_in, alpha, n_floats);
 }

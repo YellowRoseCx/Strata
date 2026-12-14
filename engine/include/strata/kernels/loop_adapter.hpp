@@ -79,6 +79,7 @@ struct LoopSchedule {
     bool active = false;
     bool has_damp = false;
     float default_damp = 1.0f;
+    float trust_k = 0.0f;          ///< >0: per-token trust-region damping alpha_eff = alpha / (1 + k * ||d|| / ||R_in||)
     std::string spec;
     uint64_t hash = 0;
     std::vector<LoopScheduleStepSpec> raw;
@@ -149,7 +150,7 @@ inline bool loop_any_active() { return loop_adapter().loaded() || loop_schedule_
 /// optional `@ALPHA` residual damping in (0, 1]) and `--loop-damp DEFAULT_DAMP` (applied to repeat visits).
 /// An identity schedule `0-(n_layers-1)` with alpha==1 leaves `active = false` so the stock path is untouched.
 bool loop_schedule_set(const std::string& spec, float default_damp, int64_t n_layers, std::string& summary,
-                       std::string& err);
+                       std::string& err, float trust_k = 0.0f);
 
 /// Clear any active adapter-free layer schedule.
 void loop_schedule_clear();
@@ -303,8 +304,9 @@ inline bool loop_tap_pass(const LoopStep& s, const LoopAdapter& la, bool bypass 
     return core ? s.pass == la.num_passes - 1 : s.pass == 0;
 }
 
-/// Residual damping blend for schedule-driven repeat visits: R_cur[i] = alpha * R_cur[i] + (1 - alpha) * R_in[i].
-void loop_blend_residual(float* R_cur, const float* R_in, float alpha, int64_t n_floats, void* stream);
+/// Residual damping blend for schedule-driven repeat visits: R_cur = alpha_eff * R_cur + (1 - alpha_eff) * R_in.
+/// When loop_schedule().trust_k > 0, computes per-token alpha_eff = alpha / (1 + k * ||R_cur - R_in|| / (||R_in|| + 1e-6)).
+void loop_blend_residual(float* R_cur, const float* R_in, float alpha, int n_tok, int64_t row_floats, void* stream);
 
 /// Anchor-grounded 4-stream HCWorkspaceEntry for `pass_idx = pass - 1` (`0 .. T-2`).
 /// `anchor`, `m_prev`, `R_out` are `[n_tok, hc_dim]` contiguous FP32 on device (`R_out` may alias `m_prev`).

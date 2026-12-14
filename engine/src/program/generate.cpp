@@ -1259,6 +1259,7 @@ struct Options {
     int32_t loop_cd_think_end = 248069;    ///< --loop-cd-think-ids START END (</think>, default Qwen3.8-Flash-Next)
     std::string loop_schedule;             ///< --loop-schedule SPEC (or STRATA_LOOP_SCHEDULE): adapter-free schedule e.g. 0-15,16-23,22-16,17-23,24-39
     float loop_damp = 1.0f;                ///< --loop-damp ALPHA (or STRATA_LOOP_DAMP): residual blend on repeat visits in (0, 1]
+    float loop_trust = 0.0f;               ///< --loop-trust K (or STRATA_LOOP_TRUST): per-token trust-region scaling alpha/(1 + K*delta)
 #endif
 };
 
@@ -1453,6 +1454,7 @@ void usage() {
                  "  --loop-schedule SPEC  adapter-free layer execution schedule (or STRATA_LOOP_SCHEDULE): comma-separated A or A-B\n"
                  "                        ascending/descending ranges with optional @ALPHA damping, e.g. 0-15,16-23,22-16,17-23,24-39\n"
                  "  --loop-damp ALPHA     default residual blend alpha in (0, 1] on repeat visits in --loop-schedule (default 1.0)\n"
+                 "  --loop-trust K        per-token trust-region scaling alpha_eff = alpha / (1 + K * ||d||/||R_in||) on damped steps (default 0.0)\n"
 #endif
                  "  --no-token-graph     A/B: two graphs per layer (the host launches each) instead of one per token\n"
                  "  --no-fused-gr        A/B: the six-kernel hyper-connection read and a separate write (native)\n"
@@ -4444,6 +4446,7 @@ int main(int argc, char** argv) {
         }
         else if (a == "--loop-schedule") o.loop_schedule = next("--loop-schedule");
         else if (a == "--loop-damp") o.loop_damp = std::strtof(next("--loop-damp"), nullptr);
+        else if (a == "--loop-trust") o.loop_trust = std::strtof(next("--loop-trust"), nullptr);
 #endif
         else if (a == "--no-spec-split") o.spec_split = false;
         else if (a == "--eos-ids") {
@@ -5536,6 +5539,10 @@ int main(int argc, char** argv) {
         if (const char* ld_env = std::getenv("STRATA_LOOP_DAMP"); ld_env != nullptr && ld_env[0] != '\0')
             o.loop_damp = std::strtof(ld_env, nullptr);
     }
+    if (o.loop_trust == 0.0f) {
+        if (const char* lt_env = std::getenv("STRATA_LOOP_TRUST"); lt_env != nullptr && lt_env[0] != '\0')
+            o.loop_trust = std::strtof(lt_env, nullptr);
+    }
     // --loop-adapter / --loop-schedule: clamp lookup window to kVerifyMaxT rows.
     if ((!o.loop_adapter.empty() || !o.loop_schedule.empty()) && o.lookup_max_t > (int) strata::kernels::kVerifyMaxT) {
         std::fprintf(stderr, "strata generate: %s: --lookup-max-t %d is clamped to %d\n",
@@ -6365,7 +6372,7 @@ int main(int argc, char** argv) {
             return 2;
         }
         std::string sched_sum, sched_err;
-        if (!strata::kernels::loop_schedule_set(o.loop_schedule, o.loop_damp, g.n_layers, sched_sum, sched_err)) {
+        if (!strata::kernels::loop_schedule_set(o.loop_schedule, o.loop_damp, g.n_layers, sched_sum, sched_err, o.loop_trust)) {
             std::fprintf(stderr, "strata generate: %s\n", sched_err.c_str());
             return 2;
         }
@@ -17683,8 +17690,8 @@ int main(int argc, char** argv) {
             } else if (strata::kernels::loop_schedule_active()) {
                 const auto& ls = strata::kernels::loop_schedule();
                 char lbuf[160];
-                std::snprintf(lbuf, sizeof lbuf, " loop_passes=2 loop_schedule=1 loop_steps=%zu loop_damp=%g",
-                              ls.raw.size(), (double) ls.default_damp);
+                std::snprintf(lbuf, sizeof lbuf, " loop_passes=2 loop_schedule=1 loop_steps=%zu loop_damp=%g loop_trust=%g",
+                              ls.raw.size(), (double) ls.default_damp, (double) ls.trust_k);
                 loop_info_s = lbuf;
             }
 #endif

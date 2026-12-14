@@ -8802,7 +8802,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         cudaMemcpyAsync(m.R_mprev, m.R, (size_t) T * D * sizeof(float), cudaMemcpyDeviceToDevice, m.cs);
                     }
                     if (sched_on && stp.damp_alpha < 1.0f && m.R_mprev != nullptr) {
-                        strata::kernels::loop_blend_residual(m.R, m.R_mprev, stp.damp_alpha, T * D, m.cs);
+                        strata::kernels::loop_blend_residual(m.R, m.R_mprev, stp.damp_alpha, (int) T, D, m.cs);
                     }
                 }
 #endif
