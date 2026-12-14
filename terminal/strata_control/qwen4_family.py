@@ -357,7 +357,7 @@ LOOP_HELP = LOOP_WORDS
 #: the strata builds on HIP and Metal are not done and stay False.
 # ("strata", "hip"): runtime evidence is the R9700 (RDNA4) only; RDNA2 / RDNA3 / gfx1151 are compile-checked (Q4-HIP, rx6000 / rx7900 / halo / rx9070 builds of strata-q4-lite with q4_loop.cu), see INT-0226.md.
 LOOP_READY = {("strata", "cuda"): True, ("strata", "hip"): True, ("strata", "metal"): True,
-              ("gguf", "cuda"): True, ("gguf", "hip"): False, ("gguf", "metal"): True}
+              ("gguf", "cuda"): True, ("gguf", "hip"): True, ("gguf", "metal"): True}
 LOOP_MTP_NOTE = "The draft layer is off while Loop (2 steps) is on."
 LOOP_ONE_REQUEST_NOTE = "Loop (2 steps) runs one request at a time."
 LOOP_COMING_NOTE = "Loop (2 steps) is coming: its engine support is not in this release yet, so it stays off."

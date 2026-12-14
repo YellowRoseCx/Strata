@@ -607,7 +607,7 @@ def strata_engine_args(cfg: dict, exe: str | None = None, *, announce: bool = Tr
     pictures_ok = bool(wants_pictures and qwen4_family.vision_ready(build, cfg.get("backend"), **_route(renv)) and engine_reads_pictures(exe, cfg))
     if wants_pictures and not pictures_ok and announce:
         print(f"[strata] {NO_IMAGES_NOTE}", flush=True)                 # the model loads and answers text: one line, never a refused start
-    df2_cap = engine_reads_dflash2(exe, cfg) if str(cfg.get("backend") or "cuda").lower() in ("cuda", "sycl") else False
+    df2_cap = engine_reads_dflash2(exe, cfg) if str(cfg.get("backend") or "cuda").lower() in ("cuda", "hip", "sycl") else False
     known = {k: v for k, v in qwen4_family.STRATA_SERVE_FLAGS.items()
              if k not in qwen4_family.STRATA_SERVE_GATED
              or (k in qwen4_family.PARALLEL_FLAGS and qwen4_family.parallel_offered(build, cfg.get("backend"), **_route(renv)))
