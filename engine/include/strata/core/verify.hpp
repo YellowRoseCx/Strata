@@ -287,6 +287,11 @@ public:
 
     /// Update the committed `<think>`-span tracking state on this stage and any successors without changing `passes`.
     void set_loop_cd_in_thinking(bool in_thinking);
+
+    /// Outer margin-gated dual-graph escalation (--loop-escalate-margin TAU --loop-cd-gamma GAMMA):
+    void set_esc_allow(bool allow) { esc_allow_ = allow; }
+    bool esc_active() const { return esc_on_ && esc_allow_ && !esc_req_disabled_; }
+    int esc_accept_limit() const { return esc_accept_limit_; }
 #endif
 
     /// Keep the first `n_keep` (1..T) tokens of the last window; advances `ss.ple_prev` by them.
@@ -740,6 +745,18 @@ private:
     CycGraphs bypass_graphs_;
     cudaGraphExec_t bypass_commit_exec_ = nullptr;
     bool bypass_loaded_ = false;
+    bool esc_on_ = false;
+    bool esc_allow_ = true;
+    bool esc_req_disabled_ = false;
+    bool in_esc_pass_ = false;
+    bool esc_fired_ = false;
+    int esc_accept_limit_ = 0;
+    float* h_esc_m_ = nullptr;   float* m_esc_m_ = nullptr;
+    float* h_esc_max_ = nullptr; float* m_esc_max_ = nullptr;
+    float* esc_base_logits_ = nullptr;
+    float esc_m0_ = 0.0f;
+    float esc_max0_ = 0.0f;
+    int64_t esc_windows_ = 0, esc_fired_total_ = 0, esc_flips_ = 0;
     void select_loop_bypass(bool bypass);
     // Per-request LoopCD-Hidden state (read via mapped staging h_cd_omega_/m_cd_omega_ inside captured graphs)
     bool loop_req_set_ = false;
@@ -858,6 +875,15 @@ private:
     bool tap_split_ = false;                      ///< STRATA_TAP_FILE on a layer split - this (first) stage gathers the chain's taps to the host
     std::vector<float> tap_split_host_;           ///< [max_t][all taps][n_embd]
     void tap_write(int T, const int32_t* tokens, int64_t pos0);
+    // STRATA_LOGIT_LENS=<path.jsonl>: exact per-step 4-stream HC GPU logit lens (off by default, 0 cost when unset)
+    std::FILE* lens_fp_ = nullptr;
+    float* lens_R_ = nullptr;                     ///< [lens_max_steps_][hc * n_embd]
+    float* lens_logits_ = nullptr;                ///< [n_vocab]
+    int lens_max_steps_ = 0;
+    struct LensStepInfo { int layer; int pass; float alpha; };
+    std::vector<LensStepInfo> lens_steps_;
+    std::vector<int32_t> lens_watch_;
+    void logit_lens_dump(int T, const int32_t* tokens, int64_t pos0, const int32_t* out);
     uint32_t* h_nf_ = nullptr;   uint32_t* m_nf_ = nullptr;     // #879: kVerifyMaxT * kNonfiniteBlocks flags
     int nf_row_ = -1;                     ///< nonfinite_row()
     int64_t nf_pos_ = -1;                 ///< nonfinite_pos()

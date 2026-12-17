@@ -860,6 +860,16 @@ Verifier::~Verifier() {
 #endif
     if (commit_exec_) cudaGraphExecDestroy(commit_exec_);
 #ifdef STRATA_WITH_LOOP
+    if (esc_on_ && esc_windows_ > 0) {
+        std::fprintf(stderr, "strata loop-escalate: windows=%lld, escalated=%lld (%.1f%%), flipped=%lld (%.1f%% of esc)\n",
+                     (long long) esc_windows_, (long long) esc_fired_total_,
+                     100.0 * (double) esc_fired_total_ / (double) esc_windows_,
+                     (long long) esc_flips_,
+                     esc_fired_total_ > 0 ? 100.0 * (double) esc_flips_ / (double) esc_fired_total_ : 0.0);
+    }
+    if (h_esc_m_) cudaFreeHost(h_esc_m_);
+    if (h_esc_max_) cudaFreeHost(h_esc_max_);
+    if (esc_base_logits_) cudaFree(esc_base_logits_);
     if (bypass_commit_exec_) cudaGraphExecDestroy(bypass_commit_exec_);
 #endif
     for (auto& kv : exec_bm_)
@@ -876,6 +886,9 @@ Verifier::~Verifier() {
     if (qcnt_) cudaFree(qcnt_);
     if (d_spec_) cudaFree(d_spec_);
     if (tap_file_) std::fclose(tap_file_);
+    if (lens_fp_) std::fclose(lens_fp_);
+    if (lens_R_) cudaFree(lens_R_);
+    if (lens_logits_) cudaFree(lens_logits_);
 #if !defined(STRATA_GPU_METAL)   // (on Metal tap_dev_ is the window's unified-memory buffer, not an allocation of this object)
     if (tap_dev_) cudaFree(tap_dev_);
 #endif
@@ -1090,6 +1103,192 @@ void Verifier::tap_write(int T, const int32_t* tokens, int64_t pos0) {
         std::fwrite(src + (size_t) t * per, sizeof(float), per, tap_file_);
     }
     std::fflush(tap_file_);
+}
+
+void Verifier::logit_lens_dump(int T, const int32_t* tokens, int64_t pos0, const int32_t* out) {
+    if (lens_fp_ == nullptr || lens_R_ == nullptr || lens_logits_ == nullptr || T < 1 || head_ == nullptr || !head_->loaded() || wt_ == nullptr)
+        return;
+    const OnDevice on_device(device_);
+    cudaStreamSynchronize(cs_);
+    const int S = std::min((int) lens_steps_.size(), lens_max_steps_);
+    if (S <= 0) return;
+    const int64_t N = g_->n_embd;
+    const int64_t HC = g_->hc;
+    const int64_t V = n_vocab_;
+    const size_t stride = (size_t) HC * (size_t) N;
+    const WeightRef* hn = wt_->find("output_hc_norm.weight");
+    const WeightRef* hd = wt_->find("output_hc_down.weight");
+    const WeightRef* hu = wt_->find("output_hc_up.weight");
+    if (!hn || !hd || !hu) return;
+
+    std::vector<float> hR((size_t) S * stride);
+    if (cudaMemcpy(hR.data(), lens_R_, hR.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) return;
+
+    std::vector<float> hz((size_t) V);
+    std::vector<float> p_final((size_t) V, 0.0f);
+    double H_final = 0.0;
+    int32_t f1_id = -1, f2_id = -1;
+
+    struct StepRec {
+        double H = 0.0, p1 = 0.0, margin = 0.0, kl = 0.0;
+        int32_t top_id[6] = {-1,-1,-1,-1,-1,-1};
+        float top_z[6] = {0,0,0,0,0,0};
+        int f1_rank = 0, f2_rank = 0;
+        float f1_z = 0.0f, f1_p = 0.0f, f2_z = 0.0f, f2_p = 0.0f;
+        std::vector<std::tuple<int32_t, int, float, float>> watch;
+        double rn = 0.0, lanes[4] = {0,0,0,0}, cos_prev = 0.0, rel_step = 0.0, cos_final = 0.0;
+    };
+    std::vector<StepRec> recs((size_t) S);
+
+    // Precompute 4-stream HC residual norms & cosines
+    const float* Rfin = hR.data() + (size_t) (S - 1) * stride;
+    double fin_norm = 0.0;
+    for (size_t i = 0; i < stride; ++i) fin_norm += (double) Rfin[i] * (double) Rfin[i];
+    fin_norm = std::sqrt(fin_norm) + 1e-12;
+    for (int s = 0; s < S; ++s) {
+        const float* Rs = hR.data() + (size_t) s * stride;
+        double sum2 = 0.0, dot_fin = 0.0;
+        for (int c = 0; c < (int) HC && c < 4; ++c) {
+            double l2 = 0.0;
+            const float* lc = Rs + (size_t) c * (size_t) N;
+            for (int64_t j = 0; j < N; ++j) l2 += (double) lc[j] * (double) lc[j];
+            recs[(size_t) s].lanes[c] = std::sqrt(l2);
+            sum2 += l2;
+        }
+        for (size_t i = 0; i < stride; ++i) dot_fin += (double) Rs[i] * (double) Rfin[i];
+        recs[(size_t) s].rn = std::sqrt(sum2);
+        recs[(size_t) s].cos_final = dot_fin / ((recs[(size_t) s].rn + 1e-12) * fin_norm);
+        if (s > 0) {
+            const float* Rp = hR.data() + (size_t) (s - 1) * stride;
+            double dot_p = 0.0, d2 = 0.0;
+            for (size_t i = 0; i < stride; ++i) {
+                dot_p += (double) Rs[i] * (double) Rp[i];
+                const double d = (double) Rs[i] - (double) Rp[i];
+                d2 += d * d;
+            }
+            const double pnorm = recs[(size_t) (s - 1)].rn + 1e-12;
+            recs[(size_t) s].cos_prev = dot_p / ((recs[(size_t) s].rn + 1e-12) * pnorm);
+            recs[(size_t) s].rel_step = std::sqrt(d2) / pnorm;
+        }
+    }
+
+    const bool mix_q8 = hd->hc_q8 != nullptr && hu->hc_q8 != nullptr;
+    // Project steps in reverse (S-1 down to 0) so p_final, f1_id, f2_id are known for KL and rank tracking
+    for (int s = S - 1; s >= 0; --s) {
+        strata::kernels::FusedGrArgs a{};
+        float* r_ptr = lens_R_ + (size_t) s * stride;
+        a.R = r_ptr;
+        a.R_out = r_ptr;
+        a.apply = false;
+        a.w_norm = (const float*) hn->data;
+        a.w_down = (const uint16_t*) hd->data;
+        a.w_up = (const uint16_t*) hu->data;
+        if (mix_q8) {
+            a.q8_down = (const uint8_t*) hd->hc_q8;
+            a.q8_up = (const uint8_t*) hu->hc_q8;
+        }
+        a.eps = EPS;
+        a.lo = lo_;
+        a.rs = rs_;
+        a.mixed = head_mixed_;
+        a.q8_cnt = nullptr;
+        a.q8_mixed = nullptr;
+        strata::kernels::fused_gr_read_multi(&a, 1, xn_, cs_);
+        strata::kernels::native_quantize_q8_1(head_mixed_, xq_, (int) N, 1, cs_);
+        strata::kernels::native_mmvq(head_->type(), head_->weights(), xq_, lens_logits_, (int) N, (int) V, 1, cs_);
+        cudaStreamSynchronize(cs_);
+        if (cudaMemcpy(hz.data(), lens_logits_, (size_t) V * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) return;
+
+        StepRec& rec = recs[(size_t) s];
+        int32_t tids[6] = {-1,-1,-1,-1,-1,-1};
+        float tzs[6] = {-1e30f,-1e30f,-1e30f,-1e30f,-1e30f,-1e30f};
+        for (int64_t v = 0; v < V; ++v) {
+            const float z = hz[(size_t) v];
+            if (z > tzs[5]) {
+                int k = 5;
+                while (k > 0 && z > tzs[k - 1]) {
+                    tzs[k] = tzs[k - 1];
+                    tids[k] = tids[k - 1];
+                    --k;
+                }
+                tzs[k] = z;
+                tids[k] = (int32_t) v;
+            }
+        }
+        for (int k = 0; k < 6; ++k) { rec.top_id[k] = tids[k]; rec.top_z[k] = tzs[k]; }
+        const double maxz = (double) tzs[0];
+        double sum_exp = 0.0, sum_ez = 0.0;
+        for (int64_t v = 0; v < V; ++v) {
+            const double d = (double) hz[(size_t) v] - maxz;
+            const double e = std::exp(d);
+            sum_exp += e;
+            sum_ez += e * d;
+        }
+        const double logZ = std::log(sum_exp);
+        rec.H = logZ - sum_ez / sum_exp;
+        rec.p1 = 1.0 / sum_exp;
+        rec.margin = (double) tzs[0] - (double) tzs[1];
+        if (s == S - 1) {
+            f1_id = tids[0];
+            f2_id = tids[1];
+            H_final = rec.H;
+            for (int64_t v = 0; v < V; ++v)
+                p_final[(size_t) v] = (float) (std::exp((double) hz[(size_t) v] - maxz) / sum_exp);
+            rec.kl = 0.0;
+        } else {
+            double cross_ent = 0.0;
+            for (int64_t v = 0; v < V; ++v) {
+                const float pf = p_final[(size_t) v];
+                if (pf > 1e-12f) cross_ent -= (double) pf * (((double) hz[(size_t) v] - maxz) - logZ);
+            }
+            rec.kl = std::max(0.0, cross_ent - H_final);
+        }
+        auto rank_of = [&](int32_t tid) -> std::tuple<int, float, float> {
+            if (tid < 0 || tid >= V) return {-1, 0.0f, 0.0f};
+            const float zt = hz[(size_t) tid];
+            int r = 0;
+            for (int64_t v = 0; v < V; ++v) if (hz[(size_t) v] > zt) ++r;
+            const float pt = (float) (std::exp((double) zt - maxz) / sum_exp);
+            return {r, zt, pt};
+        };
+        std::tie(rec.f1_rank, rec.f1_z, rec.f1_p) = rank_of(f1_id);
+        std::tie(rec.f2_rank, rec.f2_z, rec.f2_p) = rank_of(f2_id);
+        for (int32_t wid : lens_watch_) {
+            auto [wr, wz, wp] = rank_of(wid);
+            rec.watch.emplace_back(wid, wr, wz, wp);
+        }
+    }
+
+    // Write compact JSONL record
+    std::fprintf(lens_fp_, "{\"pos\":%lld,\"in_tok\":%d,\"out_tok\":%d,\"f1\":%d,\"f2\":%d,\"steps\":[",
+                 (long long) pos0, (int) tokens[0], (int) out[0], (int) f1_id, (int) f2_id);
+    for (int s = 0; s < S; ++s) {
+        const auto& st = lens_steps_[(size_t) s];
+        const auto& r = recs[(size_t) s];
+        if (s > 0) std::fputc(',', lens_fp_);
+        std::fprintf(lens_fp_,
+            "{\"s\":%d,\"l\":%d,\"p\":%d,\"a\":%.3f,\"H\":%.4f,\"m\":%.4f,\"p1\":%.5f,\"kl\":%.4f,"
+            "\"f1\":[%d,%.3f,%.5f],\"f2\":[%d,%.3f,%.5f],"
+            "\"rn\":%.2f,\"lanes\":[%.2f,%.2f,%.2f,%.2f],\"cp\":%.5f,\"rs\":%.4f,\"cf\":%.5f,"
+            "\"top\":[[%d,%.3f],[%d,%.3f],[%d,%.3f],[%d,%.3f],[%d,%.3f],[%d,%.3f]]",
+            s, st.layer, st.pass, st.alpha, r.H, r.margin, r.p1, r.kl,
+            r.f1_rank, r.f1_z, r.f1_p, r.f2_rank, r.f2_z, r.f2_p,
+            r.rn, r.lanes[0], r.lanes[1], r.lanes[2], r.lanes[3], r.cos_prev, r.rel_step, r.cos_final,
+            r.top_id[0], r.top_z[0], r.top_id[1], r.top_z[1], r.top_id[2], r.top_z[2],
+            r.top_id[3], r.top_z[3], r.top_id[4], r.top_z[4], r.top_id[5], r.top_z[5]);
+        if (!r.watch.empty()) {
+            std::fputs(",\"w\":[", lens_fp_);
+            for (size_t wi = 0; wi < r.watch.size(); ++wi) {
+                const auto& [wid, wr, wz, wp] = r.watch[wi];
+                if (wi > 0) std::fputc(',', lens_fp_);
+                std::fprintf(lens_fp_, "[%d,%d,%.3f,%.5f]", (int) wid, wr, wz, wp);
+            }
+            std::fputc(']', lens_fp_);
+        }
+        std::fputc('}', lens_fp_);
+    }
+    std::fputs("]}\n", lens_fp_);
+    std::fflush(lens_fp_);
 }
 
 bool Verifier::set_logit_bias(const std::vector<float>& bias, std::string& err) {
@@ -1324,6 +1523,51 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         tap_split_ = true;
         std::fprintf(stderr, "strata: STRATA_TAP_FILE %s: %zu taps of %lld floats per row (layer split: gathered from every stage)\n", tap_split_path, nt_all, (long long) N);
     }
+    if (const char* lens_path = std::getenv("STRATA_LOGIT_LENS"); lens_path != nullptr && lens_path[0] != '\0' && lb_ == 0 && le_ == g.n_layers) {
+#ifdef STRATA_WITH_LOOP
+        const size_t plan_n = strata::kernels::build_loop_schedule(g.n_layers, g.qsa_interval, lb_, le_, bypass_loaded_).size();
+#else
+        const size_t plan_n = (size_t) g.n_layers;
+#endif
+        lens_max_steps_ = (int) std::max<size_t>(64, plan_n + 4);
+        if (cudaMalloc((void**) &lens_R_, (size_t) lens_max_steps_ * (size_t) HC * (size_t) N * sizeof(float)) != cudaSuccess ||
+            cudaMalloc((void**) &lens_logits_, (size_t) n_vocab_ * sizeof(float)) != cudaSuccess) {
+            err = "verify: STRATA_LOGIT_LENS device allocation failed";
+            return false;
+        }
+        if (const char* lw = std::getenv("STRATA_LENS_WATCH"); lw != nullptr && lw[0] != '\0') {
+            std::string s(lw);
+            for (size_t i = 0; i < s.size();) {
+                const size_t j = s.find(',', i);
+                lens_watch_.push_back(std::atoi(s.substr(i, j == std::string::npos ? std::string::npos : j - i).c_str()));
+                if (j == std::string::npos) break;
+                i = j + 1;
+            }
+        }
+        lens_fp_ = std::fopen(lens_path, "w");
+        if (lens_fp_ == nullptr) {
+            err = std::string("verify: cannot write STRATA_LOGIT_LENS ") + lens_path;
+            return false;
+        }
+        std::fprintf(stderr, "strata: STRATA_LOGIT_LENS %s: capturing up to %d steps (watch=%zu)\n",
+                     lens_path, lens_max_steps_, lens_watch_.size());
+    }
+#ifdef STRATA_WITH_LOOP
+    esc_on_ = strata::kernels::loop_escalate_active() && lb_ == 0 && le_ == g.n_layers;
+    if (esc_on_) {
+        if (!mapped((size_t) strata::kernels::kVerifyLongT * sizeof(float), (void**) &h_esc_m_, (void**) &m_esc_m_) ||
+            !mapped((size_t) strata::kernels::kVerifyLongT * sizeof(float), (void**) &h_esc_max_, (void**) &m_esc_max_) ||
+            cudaMalloc((void**) &esc_base_logits_, (size_t) n_vocab_ * sizeof(float)) != cudaSuccess) {
+            err = "verify: loop escalation buffers allocation failed";
+            return false;
+        }
+        select_loop_bypass(true);
+        std::fprintf(stderr, "strata: loop escalation on (margin < %g, cd_gamma=%g, plaus=%g)\n",
+                     (double) strata::kernels::loop_schedule().escalate_margin,
+                     (double) strata::kernels::loop_schedule().cd_gamma,
+                     (double) strata::kernels::loop_schedule().cd_plaus);
+    }
+#endif
 #ifdef STRATA_WITH_LOOP
     if (bal_ != nullptr) {   // set_pcie_balance: four stamp words per (step, group)
         const size_t bal_n = std::max<size_t>((size_t) g.n_layers,
@@ -1771,7 +2015,8 @@ void Verifier::select_loop_bypass(bool bypass) {
 }
 
 bool Verifier::set_loop_request(int passes, float cd_omega, bool cd_thinking, bool in_thinking, std::string& err) {
-    const bool want_bypass = strata::kernels::loop_any_active() && passes == 1;
+    esc_req_disabled_ = (passes == 1);
+    const bool want_bypass = (strata::kernels::loop_any_active() && passes == 1) || esc_on_;
     if (want_bypass != bypass_loaded_) {
         if (!wait_commit(err)) return false;
         select_loop_bypass(want_bypass);
@@ -1826,7 +2071,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     const int G = ((split_ && T >= 2) || T > kVerifyMaxT) && !batch_rec_ && !tree_rec_ ? 2 : 1;
 #endif
     // Pipelined windows must wait for the host verdict/snapshot fence before mutating state.
+#ifdef STRATA_WITH_LOOP
+    const bool self_commit = T == 1 && !always_publish_ && !batch_rec_ && !esc_on_ && !STRATA_QFUSE_BLOCKS_SELF_COMMIT() && one_token_self_commit();   // see Verifier::commit
+#else
     const bool self_commit = T == 1 && !always_publish_ && !batch_rec_ && !STRATA_QFUSE_BLOCKS_SELF_COMMIT() && one_token_self_commit();   // see Verifier::commit
+#endif
     static const bool dec_batch = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
     // A batch window's rows that belong to one slot (its token, then its proposals: --batch-mtp, the pipelined groups'
     // drafts) take the solo window's launches over that run: the K/V and indexer appends, the block scores, the top-k,
@@ -3729,11 +3978,19 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         return e && e[0] == '1';
     }();
 #ifdef STRATA_WITH_LOOP
-    const bool fuse_head_gr = !any_loop && fuse_head_gr_env && (le_ == g.n_layers) && (head_ != nullptr && head_->loaded()) &&
+    const bool fuse_head_gr = !any_loop && lens_fp_ == nullptr && fuse_head_gr_env && (le_ == g.n_layers) && (head_ != nullptr && head_->loaded()) &&
 #else
-    const bool fuse_head_gr = fuse_head_gr_env && (le_ == g.n_layers) && (head_ != nullptr && head_->loaded()) &&
+    const bool fuse_head_gr = lens_fp_ == nullptr && fuse_head_gr_env && (le_ == g.n_layers) && (head_ != nullptr && head_->loaded()) &&
 #endif
                               !cvec().covers(g.n_layers - 1);
+    if (lens_fp_ != nullptr && !batch_rec_) {
+        lens_steps_.clear();
+#ifdef STRATA_WITH_LOOP
+        for (const auto& st : loop_plan) lens_steps_.push_back({(int) st.layer, st.pass, st.damp_alpha});
+#else
+        for (int64_t ll = lb_; ll < le_; ++ll) lens_steps_.push_back({(int) ll, 0, 1.0f});
+#endif
+    }
 #ifdef STRATA_WITH_LOOP
     auto post = [&](size_t sidx, int grp) -> bool {
         const LoopStep& stp = loop_plan[sidx];
@@ -4073,6 +4330,24 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         } else if (cvec().covers(l)) {
             cvec_apply(Rt(tb), l, n, HC * N, bo_ + tb * N, N, inj2_ + tb * HC, HC, true, cs);
         }
+        if (lens_fp_ != nullptr && !batch_rec_ && grp == 0) {
+#ifdef STRATA_WITH_LOOP
+            const int lidx = (int) sidx;
+            const bool already_mat = ((cyc ? (cvis->head && sidx + 1 == loop_plan.size()) : (sidx + 1 == loop_plan.size() && le_ == g.n_layers)) && !fuse_head_gr) ||
+                                     (any_loop && stp.materialize_after) || cvec().covers(l);
+#else
+            const int lidx = (int) (l - lb_);
+            const bool already_mat = (l == g.n_layers - 1 && !fuse_head_gr) || cvec().covers(l);
+#endif
+            if (lidx >= 0 && lidx < lens_max_steps_) {
+                float* dst = lens_R_ + (size_t) lidx * (size_t) HC * (size_t) N;
+                if (already_mat) {
+                    cudaMemcpyAsync(dst, Rt(0), (size_t) HC * (size_t) N * sizeof(float), cudaMemcpyDeviceToDevice, cs);
+                } else {
+                    gr_write(Rt(0), bo_, inj2_, gs, dst, cs);
+                }
+            }
+        }
         return true;
     };
 
@@ -4128,8 +4403,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         *hu = wt.find("output_hc_up.weight");
         if (!hn || !hd || !hu) { err = "verify: an output_hc_* weight is missing"; return false; }
         static const bool logits_dump = std::getenv("STRATA_LOGITS_DUMP") != nullptr;
+#ifdef STRATA_WITH_LOOP
+        const bool use_bitplane = head_ != nullptr && head_->loaded() && head_->bitplane() != nullptr &&
+                                  T <= 16 && (head_->type() == 8 || head_->type() == 14 || T >= 4) && !logits_dump && !esc_on_;
+#else
         const bool use_bitplane = head_ != nullptr && head_->loaded() && head_->bitplane() != nullptr &&
                                   T <= 16 && (head_->type() == 8 || head_->type() == 14 || T >= 4) && !logits_dump;
+#endif
         // Single-pass wide LM head + output_hc: read output_hc & output.weight ONCE for all T <= kVerifyMaxT rows!
         const bool single_pass_head = head_ != nullptr && head_->loaded() && T > kFusedGrMaxT && T <= kVerifyMaxT &&
                                       !(head_->is_split() && T <= head_->max_split_t());
@@ -4265,6 +4545,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             }
             // #879: whether each row's logits are all finite, beside the pick (read after the window's own sync)
             if (nan_guard_on()) strata::kernels::logits_nonfinite_rows(head_logits_, T, (int) n_vocab_, m_nf_, cs);
+#ifdef STRATA_WITH_LOOP
+            if (esc_on_ && !batch_rec_ && bypass_loaded_ && m_esc_m_ != nullptr)
+                strata::kernels::loop_logit_margins(head_logits_, T, (int) n_vocab_, m_esc_m_, m_esc_max_, cs);
+#endif
         }
     }
     stamp(g.n_layers, 1, 0);
@@ -5045,6 +5329,10 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     last_batch_ = false;
     split_logits_materialized_ = false;
 #ifdef STRATA_WITH_LOOP
+    if (esc_on_ && !in_esc_pass_ && !bypass_loaded_) {
+        select_loop_bypass(true);
+        esc_fired_ = false;
+    }
     // a cyclic split: which hop of the itinerary this call runs (the caller enters at the first)
     const int hop = (cyclic() && !bypass_loaded_) ? (cyc_entered_ ? cyc_hop_ : 0) : -1;
     cyc_entered_ = false;
@@ -5518,6 +5806,27 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         return true;
     }
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
+#ifdef STRATA_WITH_LOOP
+    if (in_esc_pass_ && strata::kernels::loop_schedule().cd_gamma > 0.0f && esc_base_logits_ != nullptr) {
+        const auto& ls = strata::kernels::loop_schedule();
+        strata::kernels::loop_cd_logits(head_logits_, esc_base_logits_, (int) n_vocab_,
+                                        esc_m0_, esc_max0_, ls.escalate_margin, ls.cd_gamma, ls.cd_plaus, cs_);
+        if (!(head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr))) {
+            if (argmax_rows_wanted()) {
+                argmax_rows(head_logits_, 1, (int) n_vocab_, arg_scratch_, m_out_, cs_);
+            } else {
+                SamplerParams sp_g;
+                sp_g.greedy = true;
+                sp_g.temperature = 0.0f;
+                sample_tokens(head_logits_, 1, (int) n_vocab_, nullptr, 0, sp_g, m_out_, cs_);
+            }
+            if (cudaStreamSynchronize(cs_) != cudaSuccess) {
+                err = "verify: escalated LoopCD argmax failed";
+                return false;
+            }
+        }
+    }
+#endif
     if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr)) {
         ensure_full_logits(T, false);
         ensure_head_logits(T);
@@ -5568,7 +5877,50 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             }
     }
     for (int t = 0; t < T; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
+#ifdef STRATA_WITH_LOOP
+    if (esc_on_ && esc_allow_ && !esc_req_disabled_ && !in_esc_pass_ && !batch_rec_ && h_esc_m_ != nullptr) {
+        ++esc_windows_;
+        const float tau = strata::kernels::loop_schedule().escalate_margin;
+        const float m0 = ((volatile float*) h_esc_m_)[0];
+        if (m0 < tau) {
+            const int32_t base_tok0 = out[0];
+            esc_m0_ = m0;
+            esc_max0_ = ((volatile float*) h_esc_max_)[0];
+            if (strata::kernels::loop_schedule().cd_gamma > 0.0f && esc_base_logits_ != nullptr) {
+                cudaMemcpyAsync(esc_base_logits_, head_logits_, (size_t) n_vocab_ * sizeof(float),
+                                cudaMemcpyDeviceToDevice, cs_);
+            }
+            select_loop_bypass(false);
+            in_esc_pass_ = true;
+            const bool esc_ok = run(1, tokens, pos0, pool, user, out, err);
+            in_esc_pass_ = false;
+            if (!esc_ok) {
+                select_loop_bypass(true);
+                esc_fired_ = false;
+                return false;
+            }
+            if (out[0] != base_tok0) ++esc_flips_;
+            ++esc_fired_total_;
+            esc_fired_ = true;
+            esc_accept_limit_ = 0;
+            return true;
+        }
+        esc_fired_ = false;
+        int lim = T - 1;
+        for (int k = 1; k < T; ++k) {
+            if (((volatile float*) h_esc_m_)[k] < tau) {
+                lim = k - 1;
+                break;
+            }
+        }
+        esc_accept_limit_ = lim;
+    } else if (!in_esc_pass_) {
+        esc_fired_ = false;
+        esc_accept_limit_ = T - 1;
+    }
+#endif
     if (tap_file_ != nullptr && !batch_rec_) tap_write(T, tokens, pos0);
+    if (lens_fp_ != nullptr && !batch_rec_ && !lens_steps_.empty()) logit_lens_dump(T, tokens, pos0, out);
     note_nonfinite(T, nullptr);
     // STRATA_LOGITS_DUMP=<path> (debug tap, off by default): the window's logits as the sampler saw them, written
     // AFTER the window (the stream is synchronised above and the graph capture is over, so a plain copy is legal -
@@ -6079,7 +6431,11 @@ bool Verifier::commit(int n_keep, std::string& err) {
     h_commit_[0] = n_keep;
     h_commit_[1] = n_keep - 1;
     for (int t = 0; t < max_t_; ++t) h_commit_[2 + t] = t < n_keep ? (int32_t) (last_pos0_ + t) : -1;
+#ifdef STRATA_WITH_LOOP
+    if (last_t_ == 1 && !always_publish_ && !esc_on_ && one_token_self_commit() && !STRATA_QFUSE_BLOCKS_SELF_COMMIT()) {
+#else
     if (last_t_ == 1 && !always_publish_ && one_token_self_commit() && !STRATA_QFUSE_BLOCKS_SELF_COMMIT()) {
+#endif
         // a one-token window has advanced the state itself (record_window): no commit graph. (Not with STRATA_QFUSE: its windows
         // do not self-commit, see `self_commit` there - skipping the commit here left the GDN state and the indexer tail one token behind.)
     } else {
@@ -6131,6 +6487,11 @@ bool Verifier::commit(int n_keep, std::string& err) {
         loop_cd_in_thinking_ = strata::kernels::loop_think_state_after(
             last_tokens_, n_keep, la.think_start_id, la.think_end_id, loop_cd_in_thinking_);
     }
+    if (esc_fired_) {
+        if (!wait_commit(err)) return false;
+        select_loop_bypass(true);
+        esc_fired_ = false;
+    }
 #endif
     ms_commit += ms_since(t0);
     return next_ == nullptr || next_->commit(n_keep, err);
@@ -6141,7 +6502,11 @@ bool Verifier::commit_deferred() const {
     return false;   // the Metal window keeps its own bookkeeping: never dropped
 #else
     if (last_t_ < 1) return false;
+#ifdef STRATA_WITH_LOOP
+    const bool self = last_t_ == 1 && !always_publish_ && !esc_on_ && one_token_self_commit() && !STRATA_QFUSE_BLOCKS_SELF_COMMIT();   // as commit() above
+#else
     const bool self = last_t_ == 1 && !always_publish_ && one_token_self_commit() && !STRATA_QFUSE_BLOCKS_SELF_COMMIT();   // as commit() above
+#endif
     return !self && (next_ == nullptr || next_->commit_deferred());
 #endif
 }
@@ -7891,6 +8256,27 @@ bool Verifier::pl_finish(int32_t* out, std::string& err) {
     if (le_ < g.n_layers) return true;   // an earlier stage: the hand-off is written
     const int T = fl_T_;
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
+#ifdef STRATA_WITH_LOOP
+    if (in_esc_pass_ && strata::kernels::loop_schedule().cd_gamma > 0.0f && esc_base_logits_ != nullptr) {
+        const auto& ls = strata::kernels::loop_schedule();
+        strata::kernels::loop_cd_logits(head_logits_, esc_base_logits_, (int) n_vocab_,
+                                        esc_m0_, esc_max0_, ls.escalate_margin, ls.cd_gamma, ls.cd_plaus, cs_);
+        if (!(head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr))) {
+            if (argmax_rows_wanted()) {
+                argmax_rows(head_logits_, 1, (int) n_vocab_, arg_scratch_, m_out_, cs_);
+            } else {
+                SamplerParams sp_g;
+                sp_g.greedy = true;
+                sp_g.temperature = 0.0f;
+                sample_tokens(head_logits_, 1, (int) n_vocab_, nullptr, 0, sp_g, m_out_, cs_);
+            }
+            if (cudaStreamSynchronize(cs_) != cudaSuccess) {
+                err = "verify: escalated LoopCD argmax failed";
+                return false;
+            }
+        }
+    }
+#endif
     if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr)) {
         ensure_full_logits(T, false);   // run()'s host-side sampling, Philox(seed, pos0 + t)
         SamplerParams sp = sampling_;

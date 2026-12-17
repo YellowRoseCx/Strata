@@ -1260,6 +1260,9 @@ struct Options {
     std::string loop_schedule;             ///< --loop-schedule SPEC (or STRATA_LOOP_SCHEDULE): adapter-free schedule e.g. 0-15,16-23,22-16,17-23,24-39
     float loop_damp = 1.0f;                ///< --loop-damp ALPHA (or STRATA_LOOP_DAMP): residual blend on repeat visits in (0, 1]
     float loop_trust = 0.0f;               ///< --loop-trust K (or STRATA_LOOP_TRUST): per-token trust-region scaling alpha/(1 + K*delta)
+    float loop_escalate_margin = 0.0f;     ///< --loop-escalate-margin TAU (or STRATA_LOOP_ESCALATE_MARGIN): outer margin-gated escalation
+    float loop_cd_gamma = 0.0f;            ///< --loop-cd-gamma GAMMA (or STRATA_LOOP_CD_GAMMA): smooth LoopCD contrastive gain
+    float loop_cd_plaus = 6.0f;            ///< --loop-cd-plaus DELTA (or STRATA_LOOP_CD_PLAUS): APC plausibility floor (default 6.0)
 #endif
 };
 
@@ -1455,6 +1458,9 @@ void usage() {
                  "                        ascending/descending ranges with optional @ALPHA damping, e.g. 0-15,16-23,22-16,17-23,24-39\n"
                  "  --loop-damp ALPHA     default residual blend alpha in (0, 1] on repeat visits in --loop-schedule (default 1.0)\n"
                  "  --loop-trust K        per-token trust-region scaling alpha_eff = alpha / (1 + K * ||d||/||R_in||) on damped steps (default 0.0)\n"
+                 "  --loop-escalate-margin TAU  outer margin gate: run baseline 0..39 first, escalate to --loop-schedule iff top1-top2 < TAU (default 0 = off)\n"
+                 "  --loop-cd-gamma G     with --loop-escalate-margin: smooth LoopCD z_loop + G*(1-m/TAU)*(z_loop-z_base) (default 0)\n"
+                 "  --loop-cd-plaus D     with --loop-cd-gamma: APC plausibility floor z_base >= max - D (default 6.0)\n"
 #endif
                  "  --no-token-graph     A/B: two graphs per layer (the host launches each) instead of one per token\n"
                  "  --no-fused-gr        A/B: the six-kernel hyper-connection read and a separate write (native)\n"
@@ -4447,6 +4453,9 @@ int main(int argc, char** argv) {
         else if (a == "--loop-schedule") o.loop_schedule = next("--loop-schedule");
         else if (a == "--loop-damp") o.loop_damp = std::strtof(next("--loop-damp"), nullptr);
         else if (a == "--loop-trust") o.loop_trust = std::strtof(next("--loop-trust"), nullptr);
+        else if (a == "--loop-escalate-margin") o.loop_escalate_margin = std::strtof(next("--loop-escalate-margin"), nullptr);
+        else if (a == "--loop-cd-gamma") o.loop_cd_gamma = std::strtof(next("--loop-cd-gamma"), nullptr);
+        else if (a == "--loop-cd-plaus") o.loop_cd_plaus = std::strtof(next("--loop-cd-plaus"), nullptr);
 #endif
         else if (a == "--no-spec-split") o.spec_split = false;
         else if (a == "--eos-ids") {
@@ -5543,6 +5552,18 @@ int main(int argc, char** argv) {
         if (const char* lt_env = std::getenv("STRATA_LOOP_TRUST"); lt_env != nullptr && lt_env[0] != '\0')
             o.loop_trust = std::strtof(lt_env, nullptr);
     }
+    if (o.loop_escalate_margin == 0.0f) {
+        if (const char* em_env = std::getenv("STRATA_LOOP_ESCALATE_MARGIN"); em_env != nullptr && em_env[0] != '\0')
+            o.loop_escalate_margin = std::strtof(em_env, nullptr);
+    }
+    if (o.loop_cd_gamma == 0.0f) {
+        if (const char* cg_env = std::getenv("STRATA_LOOP_CD_GAMMA"); cg_env != nullptr && cg_env[0] != '\0')
+            o.loop_cd_gamma = std::strtof(cg_env, nullptr);
+    }
+    if (o.loop_cd_plaus == 6.0f) {
+        if (const char* cp_env = std::getenv("STRATA_LOOP_CD_PLAUS"); cp_env != nullptr && cp_env[0] != '\0')
+            o.loop_cd_plaus = std::strtof(cp_env, nullptr);
+    }
     // --loop-adapter / --loop-schedule: clamp lookup window to kVerifyMaxT rows.
     if ((!o.loop_adapter.empty() || !o.loop_schedule.empty()) && o.lookup_max_t > (int) strata::kernels::kVerifyMaxT) {
         std::fprintf(stderr, "strata generate: %s: --lookup-max-t %d is clamped to %d\n",
@@ -6372,7 +6393,8 @@ int main(int argc, char** argv) {
             return 2;
         }
         std::string sched_sum, sched_err;
-        if (!strata::kernels::loop_schedule_set(o.loop_schedule, o.loop_damp, g.n_layers, sched_sum, sched_err, o.loop_trust)) {
+        if (!strata::kernels::loop_schedule_set(o.loop_schedule, o.loop_damp, g.n_layers, sched_sum, sched_err,
+                                                o.loop_trust, o.loop_escalate_margin, o.loop_cd_gamma, o.loop_cd_plaus)) {
             std::fprintf(stderr, "strata generate: %s\n", sched_err.c_str());
             return 2;
         }
@@ -17689,9 +17711,11 @@ int main(int argc, char** argv) {
                 loop_info_s = lbuf;
             } else if (strata::kernels::loop_schedule_active()) {
                 const auto& ls = strata::kernels::loop_schedule();
-                char lbuf[160];
-                std::snprintf(lbuf, sizeof lbuf, " loop_passes=2 loop_schedule=1 loop_steps=%zu loop_damp=%g loop_trust=%g",
-                              ls.raw.size(), (double) ls.default_damp, (double) ls.trust_k);
+                char lbuf[220];
+                std::snprintf(lbuf, sizeof lbuf,
+                              " loop_passes=2 loop_schedule=1 loop_steps=%zu loop_damp=%g loop_trust=%g loop_esc_m=%g loop_cd_g=%g",
+                              ls.raw.size(), (double) ls.default_damp, (double) ls.trust_k,
+                              (double) ls.escalate_margin, (double) ls.cd_gamma);
                 loop_info_s = lbuf;
             }
 #endif
@@ -22506,6 +22530,9 @@ int main(int argc, char** argv) {
                     drive.d.layers = 0;
                     drive.d.experts = 0;
                     drive.d.failed = false;
+#ifdef STRATA_WITH_LOOP
+                    ver.set_esc_allow(false);
+#endif
                     if (!ver.run(T, win.data(), q, win_pool_fn, win_pool_user, outw.data(), e) || drive.d.failed) {
                         if (drive.d.failed && drive.d.fail) e = drive.d.fail;
                         return false;
@@ -25242,6 +25269,9 @@ int main(int argc, char** argv) {
                 else if (strata::spec::mtp_q_applies(use_mtp, req_df2, use_mtp && mtp.prob(), from_sfx, first_window, T_mtp)) ver.set_spec_q(mtp.spec_q(), T_mtp - 1);   // only candidates the MTP drew
                 const auto decode_pool_fn = use_mtp && mtp.prob() ? invariant_win_pool_fn : win_pool_fn;
                 exit_if_gpu_fatal("");   // (the test hook counts windows here)
+#ifdef STRATA_WITH_LOOP
+                ver.set_esc_allow(!merged);
+#endif
                 bool run_ok = ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err);
                 while (!run_ok && !drive.d.failed && req_df2 && T > 1 && !first_window && !merged && !gated_proposal &&
                        err.find("out of memory") != std::string::npos) {
@@ -25307,6 +25337,9 @@ int main(int argc, char** argv) {
                 }
                 int a = merged ? T - 1 : 0;   // a merged window commits every row, as the prompt windows do
                 while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
+#ifdef STRATA_WITH_LOOP
+                if (!merged && ver.esc_active()) a = std::min(a, ver.esc_accept_limit());
+#endif
                 if (fol != nullptr && fol_lp != nullptr) {   // rows 0..a have valid logits (their inputs are the accepted tokens)
                     std::vector<int32_t> fol_tg((size_t) a + 1, -1);
                     for (int i = 0; i <= a; ++i) {
@@ -27807,6 +27840,9 @@ int main(int argc, char** argv) {
                 if (a > 0 && tree_path[a] != a) ++ub_branch_hits;
             } else {
                 while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
+#ifdef STRATA_WITH_LOOP
+                if (ver.esc_active()) a = std::min(a, ver.esc_accept_limit());
+#endif
                 if (ubtree_mode > 0 && !first_window && !from_sfx) ++ub_lin_rounds;
             }
             const bool initial_round = first_window;   // a single-row window: no proposal to learn from

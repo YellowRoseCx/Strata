@@ -1122,6 +1122,59 @@ __global__ void loop_blend_residual_trust_kernel(float* __restrict__ R_cur, cons
     }
 }
 
+__global__ void loop_logit_margins_kernel(const float* __restrict__ logits, int n_vocab,
+                                          float* __restrict__ out_margins, float* __restrict__ out_max) {
+    const int tok = (int) blockIdx.x;
+    const int tid = (int) threadIdx.x;
+    const float* __restrict__ row = logits + (int64_t) tok * (int64_t) n_vocab;
+
+    float m1 = -1e30f;
+    float m2 = -1e30f;
+    for (int v = tid; v < n_vocab; v += (int) blockDim.x) {
+        const float z = row[v];
+        if (z > m1) {
+            m2 = m1;
+            m1 = z;
+        } else if (z > m2) {
+            m2 = z;
+        }
+    }
+
+    __shared__ float sm1[256];
+    __shared__ float sm2[256];
+    sm1[tid] = m1;
+    sm2[tid] = m2;
+    __syncthreads();
+    for (int stride = 128; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            const float a1 = sm1[tid], a2 = sm2[tid];
+            const float b1 = sm1[tid + stride], b2 = sm2[tid + stride];
+            if (b1 > a1) {
+                sm1[tid] = b1;
+                sm2[tid] = (a1 > b2) ? a1 : b2;
+            } else {
+                sm1[tid] = a1;
+                sm2[tid] = (b1 > a2) ? b1 : a2;
+            }
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        out_max[tok] = sm1[0];
+        out_margins[tok] = sm1[0] - sm2[0];
+    }
+}
+
+__global__ void loop_cd_logits_kernel(float* __restrict__ z_loop, const float* __restrict__ z_base, int n_vocab,
+                                      float g_eff, float plaus_floor) {
+    const int v = (int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x;
+    if (v < n_vocab) {
+        const float zb = z_base[v];
+        const float zl = z_loop[v];
+        z_loop[v] = (zb >= plaus_floor) ? (zl + g_eff * (zl - zb)) : zl;
+    }
+}
+
 bool parse_i64_strict(const std::string& s, int64_t& out) {
     if (s.empty()) return false;
     char* ep = nullptr;
@@ -1156,7 +1209,7 @@ const LoopSchedule& loop_schedule() { return g_sched; }
 void loop_schedule_clear() { g_sched = LoopSchedule{}; }
 
 bool loop_schedule_set(const std::string& spec, float default_damp, int64_t n_layers, std::string& summary,
-                       std::string& err, float trust_k) {
+                       std::string& err, float trust_k, float escalate_margin, float cd_gamma, float cd_plaus) {
     loop_schedule_clear();
     if (n_layers <= 0) {
         err = "loop_schedule: invalid model layer count";
@@ -1168,6 +1221,18 @@ bool loop_schedule_set(const std::string& spec, float default_damp, int64_t n_la
     }
     if (!std::isfinite(trust_k) || trust_k < 0.0f) {
         err = "loop_schedule: --loop-trust must be >= 0 (got " + std::to_string(trust_k) + ")";
+        return false;
+    }
+    if (!std::isfinite(escalate_margin) || escalate_margin < 0.0f) {
+        err = "loop_schedule: --loop-escalate-margin must be >= 0 (got " + std::to_string(escalate_margin) + ")";
+        return false;
+    }
+    if (!std::isfinite(cd_gamma) || cd_gamma < 0.0f) {
+        err = "loop_schedule: --loop-cd-gamma must be >= 0 (got " + std::to_string(cd_gamma) + ")";
+        return false;
+    }
+    if (!std::isfinite(cd_plaus) || cd_plaus < 0.0f) {
+        err = "loop_schedule: --loop-cd-plaus must be >= 0 (got " + std::to_string(cd_plaus) + ")";
         return false;
     }
     const std::string cleaned = trim_ws(spec);
@@ -1271,6 +1336,16 @@ bool loop_schedule_set(const std::string& spec, float default_damp, int64_t n_la
         mix(0x5452555354ull);
         mix((uint64_t) kbits);
     }
+    if (escalate_margin > 0.0f) {
+        uint32_t ebits = 0, gbits = 0, pbits = 0;
+        std::memcpy(&ebits, &escalate_margin, sizeof ebits);
+        std::memcpy(&gbits, &cd_gamma, sizeof gbits);
+        std::memcpy(&pbits, &cd_plaus, sizeof pbits);
+        mix(0x455343414c415445ull);
+        mix((uint64_t) ebits);
+        mix((uint64_t) gbits);
+        mix((uint64_t) pbits);
+    }
 
     if (is_identity) {
         summary = "identity (0-" + std::to_string(n_layers - 1) + ", " + std::to_string(n_layers) +
@@ -1282,16 +1357,21 @@ bool loop_schedule_set(const std::string& spec, float default_damp, int64_t n_la
     g_sched.has_damp = has_damp;
     g_sched.default_damp = default_damp;
     g_sched.trust_k = trust_k;
+    g_sched.escalate_margin = escalate_margin;
+    g_sched.cd_gamma = cd_gamma;
+    g_sched.cd_plaus = cd_plaus;
     g_sched.spec = cleaned;
     g_sched.hash = h < 2 ? h + 2 : h;
     g_sched.raw = std::move(raw);
 
     int max_visits = 0;
     for (int c : counts) max_visits = std::max(max_visits, c);
-    char buf[256];
-    std::snprintf(buf, sizeof buf, "%zu steps (+%lld extra over %lld layers, max %dx/layer, %d reverse edges, damp=%s, trust=%g)",
+    char buf[320];
+    std::snprintf(buf, sizeof buf,
+                  "%zu steps (+%lld extra over %lld layers, max %dx/layer, %d reverse edges, damp=%s, trust=%g, esc_m=%g, cd_g=%g, plaus=%g)",
                   g_sched.raw.size(), (long long) g_sched.raw.size() - (long long) n_layers, (long long) n_layers,
-                  max_visits, backward_edges, has_damp ? "on" : "off", (double) trust_k);
+                  max_visits, backward_edges, has_damp ? "on" : "off", (double) trust_k,
+                  (double) escalate_margin, (double) cd_gamma, (double) cd_plaus);
     summary = buf;
     return true;
 }
@@ -1989,6 +2069,25 @@ void loop_blend_residual(float* R_cur, const float* R_in, float alpha, int n_tok
     const int64_t n_floats = (int64_t) n_tok * row_floats;
     const unsigned blocks = (unsigned) ((n_floats + 255) / 256);
     loop_blend_residual_kernel<<<blocks, 256, 0, static_cast<cudaStream_t>(stream)>>>(R_cur, R_in, alpha, n_floats);
+}
+
+void loop_logit_margins(const float* logits, int n_tok, int n_vocab, float* out_margins, float* out_max, void* stream) {
+    if (logits == nullptr || out_margins == nullptr || out_max == nullptr || n_tok <= 0 || n_vocab < 2) return;
+    loop_logit_margins_kernel<<<(unsigned) n_tok, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        logits, n_vocab, out_margins, out_max);
+}
+
+void loop_cd_logits(float* z_loop, const float* z_base, int n_vocab, float m_base, float z_base_max,
+                    float tau, float gamma, float plaus_delta, void* stream) {
+    if (z_loop == nullptr || z_base == nullptr || n_vocab <= 0 || tau <= 0.0f || gamma <= 0.0f) return;
+    float w = 1.0f - m_base / tau;
+    if (w <= 0.0f) return;
+    if (w > 1.0f) w = 1.0f;
+    const float g_eff = gamma * w;
+    const float plaus_floor = z_base_max - plaus_delta;
+    const unsigned blocks = (unsigned) ((n_vocab + 255) / 256);
+    loop_cd_logits_kernel<<<blocks, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        z_loop, z_base, n_vocab, g_eff, plaus_floor);
 }
 
 }  // namespace strata::kernels

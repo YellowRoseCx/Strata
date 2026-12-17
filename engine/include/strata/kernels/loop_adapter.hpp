@@ -80,6 +80,9 @@ struct LoopSchedule {
     bool has_damp = false;
     float default_damp = 1.0f;
     float trust_k = 0.0f;          ///< >0: per-token trust-region damping alpha_eff = alpha / (1 + k * ||d|| / ||R_in||)
+    float escalate_margin = 0.0f;  ///< >0: outer dual-graph escalation; run baseline 0..39 first, escalate iff margin < tau
+    float cd_gamma = 0.0f;         ///< >0: smooth LoopCD z_out = z_loop + gamma * (1 - m/tau) * (z_loop - z_base)
+    float cd_plaus = 6.0f;         ///< APC plausibility floor: only boost tokens with z_base >= z_base_max - cd_plaus
     std::string spec;
     uint64_t hash = 0;
     std::vector<LoopScheduleStepSpec> raw;
@@ -144,13 +147,15 @@ const LoopSchedule& loop_schedule();
 
 inline bool loop_schedule_active() { return loop_schedule().active; }
 inline bool loop_schedule_has_damp() { return loop_schedule().active && loop_schedule().has_damp; }
+inline bool loop_escalate_active() { return loop_schedule().active && loop_schedule().escalate_margin > 0.0f; }
 inline bool loop_any_active() { return loop_adapter().loaded() || loop_schedule_active(); }
 
 /// Parse & validate `--loop-schedule SPEC` (comma-separated `A` or `A-B` inclusive ascending/descending ranges with
 /// optional `@ALPHA` residual damping in (0, 1]) and `--loop-damp DEFAULT_DAMP` (applied to repeat visits).
 /// An identity schedule `0-(n_layers-1)` with alpha==1 leaves `active = false` so the stock path is untouched.
 bool loop_schedule_set(const std::string& spec, float default_damp, int64_t n_layers, std::string& summary,
-                       std::string& err, float trust_k = 0.0f);
+                       std::string& err, float trust_k = 0.0f, float escalate_margin = 0.0f,
+                       float cd_gamma = 0.0f, float cd_plaus = 6.0f);
 
 /// Clear any active adapter-free layer schedule.
 void loop_schedule_clear();
@@ -307,6 +312,15 @@ inline bool loop_tap_pass(const LoopStep& s, const LoopAdapter& la, bool bypass 
 /// Residual damping blend for schedule-driven repeat visits: R_cur = alpha_eff * R_cur + (1 - alpha_eff) * R_in.
 /// When loop_schedule().trust_k > 0, computes per-token alpha_eff = alpha / (1 + k * ||R_cur - R_in|| / (||R_in|| + 1e-6)).
 void loop_blend_residual(float* R_cur, const float* R_in, float alpha, int n_tok, int64_t row_floats, void* stream);
+
+/// Compute per-row top-1 vs top-2 logit margin (`max1 - max2`) and `max1` over `[n_tok, n_vocab]` FP32 logits.
+void loop_logit_margins(const float* logits, int n_tok, int n_vocab, float* out_margins, float* out_max, void* stream);
+
+/// Smooth margin-weighted LoopCD in-place on `z_loop[n_vocab]`:
+///   w = clamp(1 - m_base / tau, 0, 1), g = gamma * w
+///   z_loop[v] = (z_base[v] >= z_base_max - plaus_delta) ? (z_loop[v] + g * (z_loop[v] - z_base[v])) : z_loop[v]
+void loop_cd_logits(float* z_loop, const float* z_base, int n_vocab, float m_base, float z_base_max,
+                    float tau, float gamma, float plaus_delta, void* stream);
 
 /// Anchor-grounded 4-stream HCWorkspaceEntry for `pass_idx = pass - 1` (`0 .. T-2`).
 /// `anchor`, `m_prev`, `R_out` are `[n_tok, hc_dim]` contiguous FP32 on device (`R_out` may alias `m_prev`).

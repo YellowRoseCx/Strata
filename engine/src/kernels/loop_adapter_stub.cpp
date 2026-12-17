@@ -18,7 +18,7 @@ const LoopSchedule& loop_schedule() {
     return none;
 }
 
-bool loop_schedule_set(const std::string&, float, int64_t, std::string&, std::string& err, float) {
+bool loop_schedule_set(const std::string&, float, int64_t, std::string&, std::string& err, float, float, float, float) {
     err = "loop_schedule: --loop-schedule is only supported on CUDA/HIP builds";
     return false;
 }
@@ -95,6 +95,14 @@ void loop_cd_hidden_per_tok(const float*, const float*, float*, const float*, in
 
 void loop_blend_residual(float*, const float*, float, int, int64_t, void*) {
     throw std::runtime_error("loop_blend_residual: --loop-schedule is only supported on CUDA/HIP builds");
+}
+
+void loop_logit_margins(const float*, int, int, float*, float*, void*) {
+    throw std::runtime_error("loop_logit_margins: --loop-escalate-margin is only supported on CUDA/HIP builds");
+}
+
+void loop_cd_logits(float*, const float*, int, float, float, float, float, float, void*) {
+    throw std::runtime_error("loop_cd_logits: --loop-cd-gamma is only supported on CUDA/HIP builds");
 }
 
 }  // namespace strata::kernels

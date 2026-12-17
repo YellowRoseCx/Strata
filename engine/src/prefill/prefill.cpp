@@ -4711,7 +4711,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #ifdef STRATA_WITH_LOOP
     const auto& la_pf = strata::kernels::loop_adapter();
     const bool loop_on = la_pf.loaded() && !loop_bypass_;
-    const bool sched_on = strata::kernels::loop_schedule_active() && !loop_bypass_;
+    const bool sched_on = strata::kernels::loop_schedule_active() && !loop_bypass_ && !strata::kernels::loop_escalate_active();
     const bool any_loop = loop_on || sched_on;
     const float eff_cd_omega = loop_on ? (loop_req_set_ ? loop_cd_omega_ : la_pf.cd_omega) : 0.0f;
     const bool eff_cd_thinking = loop_req_set_ ? loop_cd_thinking_ : la_pf.cd_thinking;
@@ -4969,7 +4969,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         }
         const auto loop_plan =
             cyc_vis_ != nullptr ? cyc_vis_->steps
-                                : strata::kernels::build_loop_schedule(g.n_layers, g.qsa_interval, LB, LE, loop_bypass_);
+                                : strata::kernels::build_loop_schedule(g.n_layers, g.qsa_interval, LB, LE,
+                                                                       loop_bypass_ || strata::kernels::loop_escalate_active());
 #endif
         int64_t qsa_index = 0, gdn_index = 0;
         for (int64_t l = 0; l < LB; ++l) (core::is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
