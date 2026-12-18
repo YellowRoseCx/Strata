@@ -15,7 +15,7 @@
 namespace hy4 {
 
 int g_mla_force_simple = 0;
-int g_mla_target_blocks = 192;
+int g_mla_target_blocks = 288;
 int g_mla_batch_invariant = 0;
 
 namespace {
@@ -436,16 +436,15 @@ constexpr float NEG = -1e30f;
 
 #if !HY4_CUDA
 // ---- 3a. RDNA2 Wave32 tiled fdot2 Flash-MLA (no WMMA, no Vt copy needed) -----------------------------------------------------------------------------
-// Block = 4 waves (128 threads), handles ONE query token and ONE tile of 16 heads across 64-key tiles of a split.
-// Phase 1 (Q @ K^T): tiles 64 keys x 64 dims into sK[64][68] (8.7 KB); each thread computes 4 heads x 2 keys (8 scores) using h2_dot_f32 (v_dot2_f32_f16).
-// Phase 2 (P @ V):   tiles 64 keys x 64 latent cols transposed into sV[64][66] (8.4 KB, reusing sK, zeroing out-of-range keys on load -> exact causality);
-//                    each wave handles 16 of the 64 cols (thread owns 4 heads x 2 cols), accumulating across all 8 chunks (512 cols) in registers!
-// Total LDS: sQ (18.7 KB) + sKV (8.7 KB) + sP (2.3 KB) + s_m/s_l (0.5 KB) = 30.2 KB (2 blocks/WGP on RDNA2).
+// Block = 8 waves (256 threads), handles ONE query token and ONE tile of 16 heads across 64-key tiles of a split.
+// Waves split 2x4: wh = w >> 2 (0: heads 0..7, 1: heads 8..15), wk = w & 3 (keys/cols 16*wk + 0..15).
+// Each thread holds 2 heads x 2 cols x 8 chunks = 32 floats (ZERO scratch spill, ~64 VGPRs -> 2 blocks/WGP on RDNA2!).
 // Partial layout for S > 1 is identical to k_attend_wmma so k_combine works unchanged.
-__global__ void __launch_bounds__(128) k_attend_rdna2(const __half* __restrict__ qa, const __half* __restrict__ cache, const float* __restrict__ sinks, __half* __restrict__ out,
-                                                      float* __restrict__ part, MlaAttnArgs a, int S, int tps) {
+__global__ void __launch_bounds__(256, 2) k_attend_rdna2(const __half* __restrict__ qa, const __half* __restrict__ cache, const float* __restrict__ sinks, __half* __restrict__ out,
+                                                         float* __restrict__ part, MlaAttnArgs a, int S, int tps) {
     const int rt = blockIdx.x, sp = blockIdx.y, t = blockIdx.z;
     const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
+    const int wh = w >> 2, wk = w & 3;
     const int NH = a.NH, RT = NH / 16, h0 = rt * 16;
     __shared__ __align__(16) _Float16 sQ[16 * QP];
     __shared__ __align__(16) _Float16 sP[16 * PP];
@@ -456,12 +455,13 @@ __global__ void __launch_bounds__(128) k_attend_rdna2(const __half* __restrict__
 
     {
         const _Float16* qsrc = reinterpret_cast<const _Float16*>(qa) + ((size_t)t * NH + h0) * MLA_ROW;
-        for (int idx = tid; idx < 16 * (MLA_ROW / 8); idx += 128) {
+        for (int idx = tid; idx < 16 * (MLA_ROW / 8); idx += 256) {
             const int r = idx / (MLA_ROW / 8), c = (idx % (MLA_ROW / 8)) * 8;
             *reinterpret_cast<uint4*>(&sQ[r * QP + c]) = *reinterpret_cast<const uint4*>(qsrc + (size_t)r * MLA_ROW + c);
         }
     }
-    const int pos = a.p0 + t;
+    const int p0_use = a.p0_dev ? *a.p0_dev : a.p0;
+    const int pos = mla_query_pos(a, t, p0_use);
     const int mode = a.mode;
     int lo = 0, lo_al = 0, nk;
     if (mode == MLA_CAUSAL) nk = pos + 1;
@@ -471,28 +471,34 @@ __global__ void __launch_bounds__(128) k_attend_rdna2(const __half* __restrict__
         nk = pos - lo_al + 1;
     } else nk = a.nkeys[t];
     const int ntiles = (nk + FBK - 1) / FBK;
-    const int tb = sp * tps, te = min(ntiles, tb + tps);
+    int tps_use = tps;
+    if (mode == MLA_CAUSAL && (a.p0_dev || a.M <= 16)) {
+        tps_use = (ntiles + S - 1) / S;
+    }
+    const int tb = sp * tps_use, te = min(ntiles, tb + tps_use);
     const int32_t* klist = a.keys + (size_t)t * a.kmax;
     const _Float16* rows = reinterpret_cast<const _Float16*>(cache);
 
     // Within each wave (32 lanes = 4 head-groups x 8 col/key-groups):
-    //   hg = lane >> 3 (0..3) -> 4 heads h_loc = hg*4 + 0..3
-    //   kg = lane & 7  (0..7) -> 2 keys (Phase 1: 16*w + kg*2 + 0..1) or 2 cols (Phase 2: 16*w + kg*2 + 0..1 within each 64-col chunk)
+    //   hg = lane >> 3 (0..3) -> 2 heads h_loc = wh*8 + hg*2 + 0..1
+    //   kg = lane & 7  (0..7) -> 2 keys (Phase 1: 16*wk + kg*2 + 0..1) or 2 cols (Phase 2: 16*wk + kg*2 + 0..1)
     const int hg = lane >> 3, kg = lane & 7;
-    const int h_base = hg * 4;
+    const int h_base = wh * 8 + hg * 2;
+    const int k_idx0 = 16 * wk + kg * 2;
+    const int k_idx1 = k_idx0 + 1;
 
-    float mrun[4], lrun[4];
+    float mrun[2], lrun[2];
 #pragma unroll
-    for (int hi = 0; hi < 4; ++hi) {
+    for (int hi = 0; hi < 2; ++hi) {
         mrun[hi] = sp == 0 ? sinks[h0 + h_base + hi] : NEG;
         lrun[hi] = sp == 0 ? 1.0f : 0.0f;
     }
-    // Output accumulator: 8 chunks of 64 cols x 4 heads x 2 cols = 64 floats per thread
-    float o[8][4][2];
+    // Output accumulator: 8 chunks of 64 cols x 2 heads x 2 cols = 32 floats per thread (zero scratch!)
+    float o[8][2][2];
 #pragma unroll
     for (int ch = 0; ch < 8; ++ch)
 #pragma unroll
-        for (int hi = 0; hi < 4; ++hi) { o[ch][hi][0] = 0.f; o[ch][hi][1] = 0.f; }
+        for (int hi = 0; hi < 2; ++hi) { o[ch][hi][0] = 0.f; o[ch][hi][1] = 0.f; }
     __syncthreads();
 
     for (int tile = tb; tile < te; ++tile) {
@@ -502,24 +508,25 @@ __global__ void __launch_bounds__(128) k_attend_rdna2(const __half* __restrict__
             bool v = ie < nk;
             if (mode == MLA_WINDOW) v = v && (lo_al + ie >= lo);
             int sl = 0;
-            if (ie < nk) sl = mode == MLA_CAUSAL ? (a.ring > 0 ? ie % a.ring : ie) : (mode == MLA_WINDOW ? (lo_al + ie) % a.ring : klist[ie]);
+            if (ie < nk) {
+                const int lp = mode == MLA_CAUSAL ? ie : (mode == MLA_WINDOW ? lo_al + ie : klist[ie]);
+                sl = mla_tree_slot(a, t, lp);
+            }
             s_slot[tid] = sl;
             s_valid[tid] = v ? 1 : 0;
         }
         __syncthreads();
 
         // ---- Phase 1: S = Q @ K^T (16 heads x 64 keys, 9 chunks of 64 dims)
-        float sc[4][2];
-#pragma unroll
-        for (int hi = 0; hi < 4; ++hi) { sc[hi][0] = 0.f; sc[hi][1] = 0.f; }
+        float sc[2][2];
+        sc[0][0] = sc[0][1] = sc[1][0] = sc[1][1] = 0.f;
 
-        const int k_idx0 = 16 * w + kg * 2;
-        const int k_idx1 = k_idx0 + 1;
+#pragma nounroll
         for (int d0 = 0; d0 < MLA_ROW; d0 += 64) {
-            // 128 threads load 64 keys x 64 halves (512 uint4 loads = 4 per thread)
+            // 256 threads load 64 keys x 64 halves (512 uint4 loads = 2 per thread)
 #pragma unroll
-            for (int l = 0; l < 4; ++l) {
-                const int idx = tid + l * 128;  // 0..511 -> key = idx >> 3 (0..63), c8 = (idx & 7) * 8
+            for (int l = 0; l < 2; ++l) {
+                const int idx = tid + l * 256;  // 0..511 -> key = idx >> 3 (0..63), c8 = (idx & 7) * 8
                 const int k = idx >> 3, c8 = (idx & 7) * 8;
                 uint4 v = make_uint4(0u, 0u, 0u, 0u);
                 if (s_valid[k]) v = *reinterpret_cast<const uint4*>(rows + (size_t)s_slot[k] * MLA_ROW + d0 + c8);
@@ -530,16 +537,12 @@ __global__ void __launch_bounds__(128) k_attend_rdna2(const __half* __restrict__
             const uint32_t* kp1 = reinterpret_cast<const uint32_t*>(&sKV[k_idx1 * 68]);
             const uint32_t* qp0 = reinterpret_cast<const uint32_t*>(&sQ[(h_base + 0) * QP + d0]);
             const uint32_t* qp1 = reinterpret_cast<const uint32_t*>(&sQ[(h_base + 1) * QP + d0]);
-            const uint32_t* qp2 = reinterpret_cast<const uint32_t*>(&sQ[(h_base + 2) * QP + d0]);
-            const uint32_t* qp3 = reinterpret_cast<const uint32_t*>(&sQ[(h_base + 3) * QP + d0]);
-#pragma unroll
+#pragma unroll 4
             for (int d2 = 0; d2 < 32; ++d2) {
                 const uint32_t b0 = kp0[d2], b1 = kp1[d2];
-                const uint32_t a0 = qp0[d2], a1 = qp1[d2], a2 = qp2[d2], a3 = qp3[d2];
+                const uint32_t a0 = qp0[d2], a1 = qp1[d2];
                 sc[0][0] = h2_dot_f32(a0, b0, sc[0][0]); sc[0][1] = h2_dot_f32(a0, b1, sc[0][1]);
                 sc[1][0] = h2_dot_f32(a1, b0, sc[1][0]); sc[1][1] = h2_dot_f32(a1, b1, sc[1][1]);
-                sc[2][0] = h2_dot_f32(a2, b0, sc[2][0]); sc[2][1] = h2_dot_f32(a2, b1, sc[2][1]);
-                sc[3][0] = h2_dot_f32(a3, b0, sc[3][0]); sc[3][1] = h2_dot_f32(a3, b1, sc[3][1]);
             }
             __syncthreads();
         }
@@ -548,20 +551,20 @@ __global__ void __launch_bounds__(128) k_attend_rdna2(const __half* __restrict__
         const bool v1 = s_valid[k_idx1] != 0;
         // ---- Online softmax max across wave's 16 keys (8 lanes in kg = 0..7)
 #pragma unroll
-        for (int hi = 0; hi < 4; ++hi) {
+        for (int hi = 0; hi < 2; ++hi) {
             sc[hi][0] = v0 ? sc[hi][0] * a.scale : NEG;
             sc[hi][1] = v1 ? sc[hi][1] * a.scale : NEG;
             float mx = fmaxf(sc[hi][0], sc[hi][1]);
             mx = fmaxf(mx, __shfl_xor(mx, 1, 8));
             mx = fmaxf(mx, __shfl_xor(mx, 2, 8));
             mx = fmaxf(mx, __shfl_xor(mx, 4, 8));
-            if (kg == 0) s_m[h_base + hi][w] = mx;
+            if (kg == 0) s_m[h_base + hi][wk] = mx;
         }
         __syncthreads();
 
-        float corr[4];
+        float corr[2];
 #pragma unroll
-        for (int hi = 0; hi < 4; ++hi) {
+        for (int hi = 0; hi < 2; ++hi) {
             const int r = h_base + hi;
             const float tm = fmaxf(fmaxf(s_m[r][0], s_m[r][1]), fmaxf(s_m[r][2], s_m[r][3]));
             const float nm = fmaxf(mrun[hi], tm);
@@ -575,29 +578,30 @@ __global__ void __launch_bounds__(128) k_attend_rdna2(const __half* __restrict__
             ps += __shfl_xor(ps, 1, 8);
             ps += __shfl_xor(ps, 2, 8);
             ps += __shfl_xor(ps, 4, 8);
-            if (kg == 0) s_l[r][w] = ps;
+            if (kg == 0) s_l[r][wk] = ps;
         }
         __syncthreads();
 
 #pragma unroll
-        for (int hi = 0; hi < 4; ++hi) {
+        for (int hi = 0; hi < 2; ++hi) {
             const int r = h_base + hi;
             lrun[hi] = lrun[hi] * corr[hi] + (s_l[r][0] + s_l[r][1] + s_l[r][2] + s_l[r][3]);
         }
 #pragma unroll
         for (int ch = 0; ch < 8; ++ch)
 #pragma unroll
-            for (int hi = 0; hi < 4; ++hi) {
+            for (int hi = 0; hi < 2; ++hi) {
                 o[ch][hi][0] *= corr[hi];
                 o[ch][hi][1] *= corr[hi];
             }
 
         // ---- Phase 2: O += P @ V (8 chunks of 64 latent cols; V transposed into sKV[col][key], stride 66 halves = 33 half2s -> zero bank conflicts!)
+#pragma unroll
         for (int ch = 0; ch < 8; ++ch) {
             const int c0 = ch * 64;
 #pragma unroll
-            for (int l = 0; l < 4; ++l) {
-                const int idx = tid + l * 128;
+            for (int l = 0; l < 2; ++l) {
+                const int idx = tid + l * 256;
                 const int k = idx >> 3, c8 = (idx & 7) * 8;
                 uint4 v = make_uint4(0u, 0u, 0u, 0u);
                 if (s_valid[k]) v = *reinterpret_cast<const uint4*>(rows + (size_t)s_slot[k] * MLA_ROW + c0 + c8);
@@ -606,32 +610,26 @@ __global__ void __launch_bounds__(128) k_attend_rdna2(const __half* __restrict__
                 for (int e = 0; e < 8; ++e) sKV[(c8 + e) * 66 + k] = hv[e];
             }
             __syncthreads();
-            const int col0 = 16 * w + kg * 2;
-            const int col1 = col0 + 1;
-            const uint32_t* vp0 = reinterpret_cast<const uint32_t*>(&sKV[col0 * 66]);
-            const uint32_t* vp1 = reinterpret_cast<const uint32_t*>(&sKV[col1 * 66]);
+            const uint32_t* vp0 = reinterpret_cast<const uint32_t*>(&sKV[k_idx0 * 66]);
+            const uint32_t* vp1 = reinterpret_cast<const uint32_t*>(&sKV[k_idx1 * 66]);
             const uint32_t* pp0 = reinterpret_cast<const uint32_t*>(&sP[(h_base + 0) * PP]);
             const uint32_t* pp1 = reinterpret_cast<const uint32_t*>(&sP[(h_base + 1) * PP]);
-            const uint32_t* pp2 = reinterpret_cast<const uint32_t*>(&sP[(h_base + 2) * PP]);
-            const uint32_t* pp3 = reinterpret_cast<const uint32_t*>(&sP[(h_base + 3) * PP]);
-#pragma unroll
+#pragma unroll 4
             for (int k2 = 0; k2 < 32; ++k2) {
                 const uint32_t b0 = vp0[k2], b1 = vp1[k2];
-                const uint32_t a0 = pp0[k2], a1 = pp1[k2], a2 = pp2[k2], a3 = pp3[k2];
+                const uint32_t a0 = pp0[k2], a1 = pp1[k2];
                 o[ch][0][0] = h2_dot_f32(a0, b0, o[ch][0][0]); o[ch][0][1] = h2_dot_f32(a0, b1, o[ch][0][1]);
                 o[ch][1][0] = h2_dot_f32(a1, b0, o[ch][1][0]); o[ch][1][1] = h2_dot_f32(a1, b1, o[ch][1][1]);
-                o[ch][2][0] = h2_dot_f32(a2, b0, o[ch][2][0]); o[ch][2][1] = h2_dot_f32(a2, b1, o[ch][2][1]);
-                o[ch][3][0] = h2_dot_f32(a3, b0, o[ch][3][0]); o[ch][3][1] = h2_dot_f32(a3, b1, o[ch][3][1]);
             }
             __syncthreads();
         }
     }
 
     // ---- write (exact same layout as k_attend_wmma)
-    const int col_local = 16 * w + kg * 2;
+    const int col_local = k_idx0;
     if (S == 1) {
 #pragma unroll
-        for (int hi = 0; hi < 4; ++hi) {
+        for (int hi = 0; hi < 2; ++hi) {
             const float il = 1.0f / lrun[hi];
             __half* dst = out + ((size_t)t * NH + h0 + h_base + hi) * MLA_KV_LORA + col_local;
 #pragma unroll
@@ -644,7 +642,7 @@ __global__ void __launch_bounds__(128) k_attend_rdna2(const __half* __restrict__
         const size_t blk = ((size_t)t * RT + rt) * S + sp;
         float* po = part + blk * (16 * MLA_KV_LORA + 32);
 #pragma unroll
-        for (int hi = 0; hi < 4; ++hi) {
+        for (int hi = 0; hi < 2; ++hi) {
             float* dst = po + (size_t)(h_base + hi) * MLA_KV_LORA + col_local;
 #pragma unroll
             for (int ch = 0; ch < 8; ++ch) {
@@ -652,9 +650,9 @@ __global__ void __launch_bounds__(128) k_attend_rdna2(const __half* __restrict__
                 dst[ch * 64 + 1] = o[ch][hi][1];
             }
         }
-        if (w == 0 && kg == 0) {
+        if (wk == 0 && kg == 0) {
 #pragma unroll
-            for (int hi = 0; hi < 4; ++hi) {
+            for (int hi = 0; hi < 2; ++hi) {
                 po[16 * MLA_KV_LORA + (h_base + hi) * 2] = mrun[hi];
                 po[16 * MLA_KV_LORA + (h_base + hi) * 2 + 1] = lrun[hi];
             }
@@ -1412,11 +1410,12 @@ int choose_splits(int M, int NH, int max_keys) {
     if (base >= g_mla_target_blocks) return 1;
     const int ntiles = (max_keys + FBK - 1) / FBK;
     int S = (g_mla_target_blocks + base - 1) / base;
-    static const int div = getenv("HY4_MLA_SPLIT_DIV") ? std::max(1, atoi(getenv("HY4_MLA_SPLIT_DIV")))
+    static const int div_env = getenv("HY4_MLA_SPLIT_DIV") ? std::max(1, atoi(getenv("HY4_MLA_SPLIT_DIV"))) : 0;
+    const int div = div_env > 0 ? div_env
 #if HY4_CUDA
-        : 1;  // CUDA: 1 tile/split maximizes SM occupancy on 128-188 SM Ada/Blackwell GPUs (2.37x faster SWA decode)
+        : 1;
 #else
-        : 2;  // tiles per split block (min): 2 = at least 2 tiles of 64 keys
+        : ((!HY4_MMA || hy4_is_rdna2()) && M <= 8 ? 1 : 2);
 #endif
     S = std::min(S, std::max(1, ntiles / div));
     S = std::min(S, 128);
@@ -2240,7 +2239,7 @@ void mla_attend(hipStream_t s, const __half* qa, const __half* cache, const floa
         return;
     }
     if (!HY4_MMA || hy4_is_rdna2()) {
-        hipLaunchKernelGGL(k_attend_rdna2, dim3(a.NH / 16, S, a.M), dim3(128), 0, s, qa, cache, sinks, ctx, part, a, S, tps);
+        hipLaunchKernelGGL(k_attend_rdna2, dim3(a.NH / 16, S, a.M), dim3(256), 0, s, qa, cache, sinks, ctx, part, a, S, tps);
         if (S > 1) hipLaunchKernelGGL(k_combine, dim3(16, a.NH / 16, a.M), dim3(256), 0, s, part, ctx, a.NH, S);
         return;
     }

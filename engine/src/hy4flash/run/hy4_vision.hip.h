@@ -1103,6 +1103,7 @@ struct VisionCtx {
     int n_rows = 0;
     int32_t* d_tab = nullptr;   // [3][tab_n]
     int tab_n = 0;
+    std::vector<int32_t> h_map; // kept alive across async H2D copy in embed()
     int32_t* d_map = nullptr;
     int map_cap = 0;
     double t_encode = 0;
@@ -1168,17 +1169,17 @@ struct VisionCtx {
     // hook 1: after the text embedding of chunk [p0, p0 + T): overwrite the image positions with the image rows
     void embed(hipStream_t st, float* x, int p0, int T) {
         if (!active()) return;
-        std::vector<int32_t> map(T, -1);
+        h_map.assign((size_t)T, -1);
         bool any = false;
         for (const ImageSpan& s : spans) {
             const int a = std::max(p0, s.start), b = std::min(p0 + T, s.start + s.n);
             for (int i = a; i < b; ++i) {
-                map[i - p0] = s.row0 + (i - s.start);
+                h_map[i - p0] = s.row0 + (i - s.start);
                 any = true;
             }
         }
         if (!any) return;
-        HCK(hipMemcpyAsync(d_map, map.data(), (size_t)T * 4, hipMemcpyHostToDevice, st));
+        HCK(hipMemcpyAsync(d_map, h_map.data(), (size_t)T * 4, hipMemcpyHostToDevice, st));
         hipLaunchKernelGGL(vit::k_scatter_rows, dim3(T), dim3(256), 0, st, x, (const float*)d_rows, (const int32_t*)d_map, T);
     }
     // hook 2: positions of the chunk are not index + 0 any more (a picture is in the context): redo the rope of q (qa rope part) and of the new keys with the 3D positions
@@ -1200,6 +1201,25 @@ struct VisionCtx {
     // positions of the generated tokens follow index + delta (RopeDev.tail_from / delta); true when the 3D rope path is needed for this chunk
     bool needs_fix(int p0, int T) const { return active() && (pos.delta != 0 || p0 < tab_n); }
 };
+
+// Exact VRAM headroom needed for GPU Vision encoding (weights + peak ViT workspace + allocator margin) so large images never OOM to slow CPU fallback.
+inline size_t vision_need_vram(const std::vector<ImageRec>& recs, const VitCfg& c = VitCfg()) {
+    size_t max_ws = 0;
+    for (const ImageRec& rc : recs) {
+        const size_t gh = (size_t)rc.h / (size_t)c.patch, gw = (size_t)rc.w / (size_t)c.patch, N = gh * gw;
+        const size_t M2 = (gh / 2) * (gw / 2), D = (size_t)c.hidden, FF = (size_t)c.ffn;
+        const size_t ldv = (N + 63) & ~(size_t)63;
+        const size_t ws = (size_t)rc.h * (size_t)rc.w * 3
+                        + N * 768 * 2
+                        + N * D * (4 + 4 + 2 + 2 + 2)
+                        + std::max(N * D * 2, D * ldv * 2)
+                        + N * FF * 2
+                        + M2 * D * 4 * 2 * 2
+                        + M2 * (size_t)c.out_hidden * 4;
+        if (ws > max_ws) max_ws = ws;
+    }
+    return std::max<size_t>(2048ull << 20, (1088ull << 20) + max_ws + (384ull << 20));
+}
 
 }  // namespace hy4
 

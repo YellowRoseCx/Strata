@@ -140,33 +140,33 @@ __device__ __forceinline__ void quant_x_sub_i8(RowPtrFn xrow_fn, int k0, int* xs
         am = fmaxf(am, __shfl_xor(am, 2));
         const float dh = am * (1.0f / 127.0f);
         const float ih = am > 0.f ? (127.0f / am) : 0.f;
-        int qh[16];
-#pragma unroll
-        for (int i = 0; i < 16; ++i) qh[i] = clamp_i8(f[i] * ih);
+        float am2 = 0.f;
+        auto q_and_res = [&](int idx) -> int {
+            const int qv = clamp_i8(f[idx] * ih);
+            if constexpr (TWO_TERM) {
+                const float rv = f[idx] - dh * (float)qv;
+                f[idx] = rv;
+                am2 = fmaxf(am2, fabsf(rv));
+            }
+            return qv;
+        };
         int4 p4;
-        p4.x = pack4_i8(qh[0], qh[1], qh[2], qh[3]);
-        p4.y = pack4_i8(qh[4], qh[5], qh[6], qh[7]);
-        p4.z = pack4_i8(qh[8], qh[9], qh[10], qh[11]);
-        p4.w = pack4_i8(qh[12], qh[13], qh[14], qh[15]);
+        p4.x = pack4_i8(q_and_res(0), q_and_res(1), q_and_res(2), q_and_res(3));
+        p4.y = pack4_i8(q_and_res(4), q_and_res(5), q_and_res(6), q_and_res(7));
+        p4.z = pack4_i8(q_and_res(8), q_and_res(9), q_and_res(10), q_and_res(11));
+        p4.w = pack4_i8(q_and_res(12), q_and_res(13), q_and_res(14), q_and_res(15));
         *reinterpret_cast<int4*>(&xs_hi[r * 16 + q * 4]) = p4;
         if (q == 0) d_hi[r] = dh;
         if constexpr (TWO_TERM) {
-            float res[16];
-            float am2 = 0.f;
-#pragma unroll
-            for (int i = 0; i < 16; ++i) {
-                res[i] = f[i] - dh * (float)qh[i];
-                am2 = fmaxf(am2, fabsf(res[i]));
-            }
             am2 = fmaxf(am2, __shfl_xor(am2, 1));
             am2 = fmaxf(am2, __shfl_xor(am2, 2));
             const float dl = am2 * (1.0f / 127.0f);
             const float il = am2 > 0.f ? (127.0f / am2) : 0.f;
             int4 pl;
-            pl.x = pack4_i8(clamp_i8(res[0] * il), clamp_i8(res[1] * il), clamp_i8(res[2] * il), clamp_i8(res[3] * il));
-            pl.y = pack4_i8(clamp_i8(res[4] * il), clamp_i8(res[5] * il), clamp_i8(res[6] * il), clamp_i8(res[7] * il));
-            pl.z = pack4_i8(clamp_i8(res[8] * il), clamp_i8(res[9] * il), clamp_i8(res[10] * il), clamp_i8(res[11] * il));
-            pl.w = pack4_i8(clamp_i8(res[12] * il), clamp_i8(res[13] * il), clamp_i8(res[14] * il), clamp_i8(res[15] * il));
+            pl.x = pack4_i8(clamp_i8(f[0] * il), clamp_i8(f[1] * il), clamp_i8(f[2] * il), clamp_i8(f[3] * il));
+            pl.y = pack4_i8(clamp_i8(f[4] * il), clamp_i8(f[5] * il), clamp_i8(f[6] * il), clamp_i8(f[7] * il));
+            pl.z = pack4_i8(clamp_i8(f[8] * il), clamp_i8(f[9] * il), clamp_i8(f[10] * il), clamp_i8(f[11] * il));
+            pl.w = pack4_i8(clamp_i8(f[12] * il), clamp_i8(f[13] * il), clamp_i8(f[14] * il), clamp_i8(f[15] * il));
             *reinterpret_cast<int4*>(&xs_lo[r * 16 + q * 4]) = pl;
             if (q == 0) d_lo[r] = dl;
         }
@@ -228,7 +228,7 @@ __device__ __forceinline__ void sdot4_k16(const int* xs, const int* ws_g, int m0
 #pragma unroll
         for (int j = 0; j < TN; ++j) ih[i][j] = 0;
 
-#pragma unroll
+#pragma unroll 1
     for (int k4 = 0; k4 < 4; ++k4) {
         int4 a4[TM];
 #pragma unroll

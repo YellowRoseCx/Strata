@@ -170,12 +170,29 @@ struct GpuModel {
     // host-mapped embed_tokens (discrete cards < 48 GB): frees 0.38 GB of d_trunk VRAM
     uint8_t* h_embed = nullptr;
     uint8_t* d_embed_mapped = nullptr;
-    // adaptive VRAM expert cache pool allocated as independent ~384 MiB slabs so kv_grow_to() can reclaim slabs to keep 32K-128K KV 100% in VRAM!
+    // adaptive VRAM expert cache pool allocated as independent slabs (supports dual-pool S3_K/S4_K sizing with zero VRAM waste!)
+    struct VCacheSlab {
+        uint8_t* ptr = nullptr;
+        int first_slot = 0;
+        int nslots = 0;
+        int pool = 0;
+        size_t slot_bytes = 0;
+    };
     std::vector<uint8_t*> vcache_slabs;
+    std::vector<VCacheSlab> vcache_slab_meta;
+    std::vector<uint8_t*> vcache_slot_ptrs;  // [vcache_nslots] O(1) device pointer
+    std::vector<uint8_t> vcache_slot_pool;   // [vcache_nslots] pool id (0 or 1)
+    size_t vcache_pool_bytes[2] = {0, 0};
+    int vcache_pool_nslots[2] = {0, 0};
+    bool vcache_dual_pool = false;
+    size_t vcache_total_bytes = 0;
+    std::vector<int> vcache_init_list;       // pre-selected expert idx (l*512+e) for zero-duplication VRAM startup
+    std::vector<uint64_t> hot_counts_init;   // optional learned routing counts loaded from <model>.hotranks
     int vcache_slots_per_slab = 0;
     size_t vcache_slot_bytes = 0;
     int vcache_nslots = 0;
     uint8_t* vcache_slot_ptr(int s) const {
+        if ((size_t)s < vcache_slot_ptrs.size()) return vcache_slot_ptrs[(size_t)s];
         return vcache_slabs[(size_t)(s / vcache_slots_per_slab)] + (size_t)(s % vcache_slots_per_slab) * vcache_slot_bytes;
     }
     uint64_t vcache_slot_off(int s) const {
@@ -427,9 +444,9 @@ inline double wddm_vram_floor_gb(size_t total_bytes) {
     // >= 30 GiB cards (e.g. 48 GB RTX 4090) keep >= 2.00 GiB free; 20-30 GiB keep >= 1.00 GiB; 12-16 GiB keep >= 0.65 GB.
     if (tot_gib >= 30.0) return 2.15;   // 2.00 GiB
     if (tot_gib >= 20.0) return 1.074;  // 1.00 GiB
-    if (tot_gib >= 11.0) return 0.65;
-    if (tot_gib >= 5.5)  return 0.35;
-    return 0.25;
+    if (tot_gib >= 11.0) return 0.25;   // vcache_release_vram() reclaims 64 MiB slabs dynamically on KV growth
+    if (tot_gib >= 5.5)  return 0.25;
+    return 0.20;
 #endif
 }
 
@@ -1117,86 +1134,258 @@ inline bool load_experts_tiered(GpuModel& g, const std::string& path, size_t vra
         }
     }
     uint64_t vb = vb_gpu[0];
-    // Size adaptive vcache slots to the largest remaining non-VRAM (tier != 0) expert so static S6/S8 hot experts do not bloat dynamic slot stride!
-    size_t vcache_slot_sz = max_body_sz;
-    if (ng == 1 && cpu_mode && dyn_frac > 0.01 && vram_budget > vb) {
-        size_t t2_max = 0;
-        for (size_t i = 0; i < N; ++i)
-            if (tier[i] != 0) t2_max = std::max<size_t>(t2_max, (size_t)al(dir[i].body_bytes));
-        if (t2_max > 0 && t2_max < vcache_slot_sz) vcache_slot_sz = t2_max;
-        dyn_slots = vcache_slot_sz > 0 ? (int)((vram_budget - vb) / vcache_slot_sz) : 0;
-        dyn_bytes = (size_t)dyn_slots * vcache_slot_sz;
-    }
-    uint64_t n_v = nv_gpu[0], n_h = 0, n_cold = 0, cold_bytes = 0;
-    for (size_t i = 0; i < N; ++i) {
-        if (tier[i] == 1 && cpu_mode) tier[i] = 2;
-        if (tier[i] == 1) { off[i] = hb; hb += al(dir[i].body_bytes); ++n_h; }
-        else if (tier[i] == 2) ++n_h;
-    }
-    if (cpu_mode) {
-        // RAM budget for the host-resident experts: the cold tail (highest ranks, rank-major order) is not loaded and is read from the file on demand (SSD) instead
-        uint64_t host_total = 0;
-        for (size_t i = 0; i < N; ++i)
-            if (tier[i] == 2) host_total += al(dir[i].body_bytes);
-        const double budget_gb = ram_budget_gb;
-        const uint64_t budget = host_room_bytes;
-        if (host_total > budget) {
-            uint64_t used2 = 0;
-            bool cold = false;
-            for (size_t r = 0; r < 512; ++r)
-                for (size_t L = 0; L < N / 512; ++L) {
-                    const size_t i = L * 512 + r;
-                    if (tier[i] != 2) continue;
-                    const uint64_t sz = al(dir[i].body_bytes);
-                    if (!cold && used2 + sz > budget) cold = true;
-                    if (cold) { tier[i] = 3; ++n_cold; cold_bytes += sz; --n_h; }
-                    else used2 += sz;
+    // Load optional persistent routing frequencies (<model>.hotranks) so VRAM + RAM immediately hold the true hottest experts!
+    bool have_hotranks = false;
+    g.hot_counts_init.assign(N, 0);
+    {
+        const char* hr_env = getenv("HY4_HOTRANKS");
+        const bool hr_allow = !(hr_env && atoi(hr_env) == 0);
+        const std::string hr_path = path + ".hotranks";
+        if (FILE* hf = hr_allow ? fopen(hr_path.c_str(), "rb") : nullptr) {
+            char magic[8] = {};
+            uint32_t cnt = 0;
+            if (fread(magic, 1, 8, hf) == 8 && memcmp(magic, "HY4HR001", 8) == 0 &&
+                fread(&cnt, 4, 1, hf) == 1 && cnt == (uint32_t)N &&
+                fread(g.hot_counts_init.data(), sizeof(uint64_t), N, hf) == N) {
+                uint64_t tot_h = 0;
+                for (uint64_t v : g.hot_counts_init) tot_h += v;
+                if (tot_h > 0) {
+                    have_hotranks = true;
+                    // Update per-layer hotness ranks (0 = hottest) from learned counts
+                    for (size_t L = 0; L < N / 512; ++L) {
+                        std::vector<int> perm(512);
+                        for (int e = 0; e < 512; ++e) perm[e] = e;
+                        std::stable_sort(perm.begin(), perm.end(), [&](int a, int b) {
+                            return g.hot_counts_init[L * 512 + a] > g.hot_counts_init[L * 512 + b];
+                        });
+                        for (int r = 0; r < 512; ++r) g.expert_rank[L * 512 + perm[r]] = r;
+                    }
+                    fprintf(stderr, "[load] loaded learned routing hotranks from %s (%llu total hits)\n", hr_path.c_str(), (unsigned long long)tot_h);
                 }
-            fprintf(stderr, "[load] RAM budget %.1f GB for the host experts (%.1f GB wanted): %llu experts (%.2f GB, the coldest ranks) stay on the SSD\n", budget_gb, host_total / 1e9, (unsigned long long)n_cold,
-                    cold_bytes / 1e9);
+            }
+            fclose(hf);
         }
     }
+    // Build hottest-first directory-index order (global learned hits when .hotranks exists, else rank-major)
+    std::vector<size_t> order;
+    order.reserve(N);
+    if (have_hotranks) {
+        for (size_t i = 0; i < N; ++i) order.push_back(i);
+        std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+            const uint64_t ca = g.hot_counts_init[(a / 512) * 512 + dir[a].expert_id];
+            const uint64_t cb = g.hot_counts_init[(b / 512) * 512 + dir[b].expert_id];
+            if (ca != cb) return ca > cb;
+            return (a % 512) < (b % 512);
+        });
+    } else {
+        for (size_t r = 0; r < 512; ++r)
+            for (size_t L = 0; L < N / 512; ++L) order.push_back(L * 512 + r);
+    }
+
     HCK(hipSetDevice(g.primary_gpu));
     {
         const hipError_t se = hipMalloc((void**)&g.d_sec4, vb ? vb : 4096);
         if (se != hipSuccess && uma_pool && vb > (4ull << 30)) {
-            // #6648: the whole static arena is one allocation (the kernels address `sec4 + body_off`); on a unified-memory chip it can still fail when the
-            // pool is fragmented or the driver's limit is below what was asked. Plan again with a tenth less instead of ending the load.
             (void)hipGetLastError();
             fprintf(stderr, "[load] unified memory: the %.2f GB expert arena could not be allocated; planning again with %.2f GB\n", vb / 1e9, 0.9 * vb / 1e9);
             return load_experts_tiered(g, path, (size_t)(0.9 * (double)vb), cpu_mode, err);
         }
         HCK(se);
     }
+    // Allocate Dual-Pool (or Single-Pool) dynamic vcache slabs FIRST so we know exact slot counts before assigning RAM vs SSD!
     g.vcache_slabs.clear();
-    g.vcache_slot_bytes = vcache_slot_sz;
-    {
-        size_t vf_s = 0, vt_s = 0;
-        HCK(hipMemGetInfo(&vf_s, &vt_s));
-        // Finer 64 MiB slabs on <= 13.5 GiB cards so KV growth / Vision reclaims only 64 MiB at a time and zero VRAM is lost to slab rounding!
-        const size_t slab_bytes = (vt_s <= (size_t)(13.5 * 1073741824.0)) ? (64ull << 20) : (384ull << 20);
-        g.vcache_slots_per_slab = vcache_slot_sz > 0 ? std::max(1, (int)(slab_bytes / vcache_slot_sz)) : 1;
-    }
-    int actual_dyn = 0;
-    const double keep_res_gb = getenv("HY4_RESERVE_GB") ? std::max(0.0, atof(getenv("HY4_RESERVE_GB"))) : 0.0;
-    const size_t keep_res_bytes = (keep_res_gb > 0.0 && !gpu_is_uma()) ? (size_t)(keep_res_gb * 1073741824.0) : 0u;
-    while (actual_dyn < dyn_slots) {
-        const int take = std::min(g.vcache_slots_per_slab, dyn_slots - actual_dyn);
-        const size_t slab_b = (size_t)take * vcache_slot_sz;
-        if (keep_res_bytes > 0) {
-            size_t cur_fr = 0, cur_tot = 0;
-            if (hipMemGetInfo(&cur_fr, &cur_tot) == hipSuccess && cur_fr <= slab_b + keep_res_bytes) {
-                break;  // Never eat into reserved KV + workspace + VRAM safety headroom (#6693)
+    g.vcache_slab_meta.clear();
+    g.vcache_slot_ptrs.clear();
+    g.vcache_slot_pool.clear();
+    g.vcache_init_list.clear();
+    g.vcache_pool_bytes[0] = g.vcache_pool_bytes[1] = 0;
+    g.vcache_pool_nslots[0] = g.vcache_pool_nslots[1] = 0;
+    g.vcache_dual_pool = false;
+    g.vcache_total_bytes = 0;
+    size_t vcache_slot_sz = max_body_sz;
+    dyn_slots = 0;
+    dyn_bytes = 0;
+    if (ng == 1 && cpu_mode && dyn_frac > 0.01 && vram_budget > vb) {
+        size_t t2_min = SIZE_MAX, t2_max = 0;
+        for (size_t i = 0; i < N; ++i) {
+            if (tier[i] == 0) continue;
+            const size_t sz = (size_t)al(dir[i].body_bytes);
+            if (sz > 0) {
+                t2_min = std::min(t2_min, sz);
+                t2_max = std::max(t2_max, sz);
             }
         }
-        uint8_t* slab = nullptr;
-        if (hipMalloc((void**)&slab, slab_b) != hipSuccess) { (void)hipGetLastError(); break; }
-        g.vcache_slabs.push_back(slab);
-        actual_dyn += take;
+        if (t2_max > 0 && t2_max < vcache_slot_sz) vcache_slot_sz = t2_max;
+        const size_t dyn_budget = vram_budget - vb;
+        size_t n_small = 0, n_large = 0;
+        for (size_t i = 0; i < N; ++i) {
+            if (tier[i] == 0) continue;
+            if ((size_t)al(dir[i].body_bytes) <= t2_min) ++n_small;
+            else ++n_large;
+        }
+        const bool use_dual = (n_small > 0 && n_large > 0 && t2_max > t2_min && (double)t2_max > 1.15 * (double)t2_min && (double)n_small >= 0.30 * (double)(n_small + n_large));
+        const double keep_res_gb = getenv("HY4_RESERVE_GB") ? std::max(0.0, atof(getenv("HY4_RESERVE_GB"))) : 0.0;
+        const size_t keep_res_bytes = (keep_res_gb > 0.0 && !gpu_is_uma()) ? (size_t)(keep_res_gb * 1073741824.0) : 0u;
+        const size_t slab_target = 64ull << 20;  // 64 MiB slabs: minimal rounding loss & fine-grained KV reclaim!
+        if (use_dual) {
+            g.vcache_dual_pool = true;
+            g.vcache_pool_bytes[0] = t2_min;
+            g.vcache_pool_bytes[1] = t2_max;
+            g.vcache_slot_bytes = t2_max;
+            const double avg_sz = ((double)n_small * (double)t2_min + (double)n_large * (double)t2_max) / (double)(n_small + n_large);
+            const int tot_want = (int)((double)dyn_budget / avg_sz);
+            int want[2];
+            want[0] = std::max(1, (int)std::lround((double)tot_want * (double)n_small / (double)(n_small + n_large)));
+            want[1] = std::max(1, (int)((dyn_budget > (size_t)want[0] * t2_min) ? ((dyn_budget - (size_t)want[0] * t2_min) / t2_max) : 1));
+            const int sps[2] = {std::max(1, (int)(slab_target / t2_min)), std::max(1, (int)(slab_target / t2_max))};
+            g.vcache_slots_per_slab = sps[0];
+            int got[2] = {0, 0};
+            for (;;) {
+                const int rem0 = want[0] - got[0], rem1 = want[1] - got[1];
+                if (rem0 <= 0 && rem1 <= 0) break;
+                // Interleave slabs by fill ratio so releasing tail slabs keeps both pools balanced
+                const double f0 = rem0 > 0 ? (double)got[0] / (double)want[0] : 2.0;
+                const double f1 = rem1 > 0 ? (double)got[1] / (double)want[1] : 2.0;
+                int p = (f0 <= f1) ? 0 : 1;
+                if (got[p] >= want[p]) p ^= 1;
+                const int take = std::min(sps[p], want[p] - got[p]);
+                const size_t sb = (size_t)take * g.vcache_pool_bytes[p];
+                if (keep_res_bytes > 0) {
+                    size_t cur_fr = 0, cur_tot = 0;
+                    if (hipMemGetInfo(&cur_fr, &cur_tot) == hipSuccess && cur_fr <= sb + keep_res_bytes) {
+                        // Try a smaller tail slab that fits inside remaining headroom
+                        const size_t spare = cur_fr > keep_res_bytes ? (cur_fr - keep_res_bytes) : 0;
+                        const int fit = (int)(spare / g.vcache_pool_bytes[p]);
+                        if (fit <= 0) break;
+                        const size_t sb2 = (size_t)std::min(fit, take) * g.vcache_pool_bytes[p];
+                        uint8_t* slab = nullptr;
+                        if (hipMalloc((void**)&slab, sb2) != hipSuccess) { (void)hipGetLastError(); break; }
+                        const int n_add = std::min(fit, take);
+                        const int first = (int)g.vcache_slot_ptrs.size();
+                        g.vcache_slabs.push_back(slab);
+                        g.vcache_slab_meta.push_back({slab, first, n_add, p, g.vcache_pool_bytes[p]});
+                        for (int k = 0; k < n_add; ++k) {
+                            g.vcache_slot_ptrs.push_back(slab + (size_t)k * g.vcache_pool_bytes[p]);
+                            g.vcache_slot_pool.push_back((uint8_t)p);
+                        }
+                        got[p] += n_add;
+                        g.vcache_pool_nslots[p] += n_add;
+                        g.vcache_total_bytes += sb2;
+                        break;
+                    }
+                }
+                uint8_t* slab = nullptr;
+                if (hipMalloc((void**)&slab, sb) != hipSuccess) { (void)hipGetLastError(); break; }
+                const int first = (int)g.vcache_slot_ptrs.size();
+                g.vcache_slabs.push_back(slab);
+                g.vcache_slab_meta.push_back({slab, first, take, p, g.vcache_pool_bytes[p]});
+                for (int k = 0; k < take; ++k) {
+                    g.vcache_slot_ptrs.push_back(slab + (size_t)k * g.vcache_pool_bytes[p]);
+                    g.vcache_slot_pool.push_back((uint8_t)p);
+                }
+                got[p] += take;
+                g.vcache_pool_nslots[p] += take;
+                g.vcache_total_bytes += sb;
+            }
+            dyn_slots = (int)g.vcache_slot_ptrs.size();
+            dyn_bytes = g.vcache_total_bytes;
+            fprintf(stderr, "[vcache] dual-pool adaptive VRAM: pool0=%d x %.2f MB (%.2f GB) + pool1=%d x %.2f MB (%.2f GB) = %d slots (%.2f GB)\n",
+                    g.vcache_pool_nslots[0], t2_min / 1e6, (g.vcache_pool_nslots[0] * (double)t2_min) / 1e9,
+                    g.vcache_pool_nslots[1], t2_max / 1e6, (g.vcache_pool_nslots[1] * (double)t2_max) / 1e9,
+                    dyn_slots, dyn_bytes / 1e9);
+        } else {
+            g.vcache_slot_bytes = vcache_slot_sz;
+            g.vcache_pool_bytes[0] = vcache_slot_sz;
+            dyn_slots = vcache_slot_sz > 0 ? (int)(dyn_budget / vcache_slot_sz) : 0;
+            g.vcache_slots_per_slab = vcache_slot_sz > 0 ? std::max(1, (int)(slab_target / vcache_slot_sz)) : 1;
+            int actual_dyn = 0;
+            while (actual_dyn < dyn_slots) {
+                const int take = std::min(g.vcache_slots_per_slab, dyn_slots - actual_dyn);
+                const size_t slab_b = (size_t)take * vcache_slot_sz;
+                if (keep_res_bytes > 0) {
+                    size_t cur_fr = 0, cur_tot = 0;
+                    if (hipMemGetInfo(&cur_fr, &cur_tot) == hipSuccess && cur_fr <= slab_b + keep_res_bytes) break;
+                }
+                uint8_t* slab = nullptr;
+                if (hipMalloc((void**)&slab, slab_b) != hipSuccess) { (void)hipGetLastError(); break; }
+                const int first = (int)g.vcache_slot_ptrs.size();
+                g.vcache_slabs.push_back(slab);
+                g.vcache_slab_meta.push_back({slab, first, take, 0, vcache_slot_sz});
+                for (int k = 0; k < take; ++k) {
+                    g.vcache_slot_ptrs.push_back(slab + (size_t)k * vcache_slot_sz);
+                    g.vcache_slot_pool.push_back(0);
+                }
+                actual_dyn += take;
+                g.vcache_pool_nslots[0] += take;
+                g.vcache_total_bytes += slab_b;
+            }
+            dyn_slots = actual_dyn;
+            dyn_bytes = g.vcache_total_bytes;
+        }
+    } else {
+        g.vcache_slot_bytes = vcache_slot_sz;
     }
-    dyn_slots = actual_dyn;
-    dyn_bytes = (size_t)dyn_slots * vcache_slot_sz;
     g.vcache_nslots = dyn_slots;
+
+    uint64_t n_v = nv_gpu[0], n_h = 0, n_cold = 0, cold_bytes = 0, n_cold_only = 0, cold_only_bytes = 0;
+    std::vector<uint8_t> in_vcache_init(N, 0);
+    for (size_t i = 0; i < N; ++i) {
+        if (tier[i] == 1 && cpu_mode) tier[i] = 2;
+        if (tier[i] == 1) { off[i] = hb; hb += al(dir[i].body_bytes); ++n_h; }
+        else if (tier[i] == 2) ++n_h;
+    }
+    if (cpu_mode) {
+        uint64_t host_total = 0;
+        for (size_t i = 0; i < N; ++i)
+            if (tier[i] == 2) host_total += al(dir[i].body_bytes);
+        const double budget_gb = ram_budget_gb;
+        const uint64_t budget = host_room_bytes;
+        // Zero-duplication VRAM placement: when experts spill to NVMe, place the hottest dyn_slots experts directly
+        // into dynamic VRAM (NVMe-backed as tier=3 if ever evicted) so the FULL RAM budget holds unique next-hottest experts!
+        const char* zdup_env = getenv("HY4_VCACHE_ZERO_DUP");
+        const bool zero_dup = (ng == 1 && dyn_slots > 0 && host_total > budget && !(zdup_env && atoi(zdup_env) == 0));
+        if (zero_dup) {
+            int picked[2] = {0, 0};
+            for (size_t i : order) {
+                if (tier[i] != 2) continue;
+                const int p = (g.vcache_dual_pool && al(dir[i].body_bytes) > g.vcache_pool_bytes[0]) ? 1 : 0;
+                if (picked[p] < g.vcache_pool_nslots[p]) {
+                    in_vcache_init[i] = 1;
+                    tier[i] = 3;  // NVMe-backed if ever evicted from VRAM; does NOT consume RAM!
+                    ++n_cold;
+                    cold_bytes += al(dir[i].body_bytes);
+                    --n_h;
+                    g.vcache_init_list.push_back((int)((i / 512) * 512 + dir[i].expert_id));
+                    ++picked[p];
+                }
+            }
+            host_total = 0;
+            for (size_t i = 0; i < N; ++i)
+                if (tier[i] == 2) host_total += al(dir[i].body_bytes);
+        }
+        if (host_total > budget) {
+            uint64_t used2 = 0;
+            bool cold = false;
+            for (size_t i : order) {
+                if (tier[i] != 2) continue;
+                const uint64_t sz = al(dir[i].body_bytes);
+                if (!cold && used2 + sz > budget) cold = true;
+                if (cold) {
+                    tier[i] = 3;
+                    ++n_cold;
+                    cold_bytes += sz;
+                    ++n_cold_only;
+                    cold_only_bytes += sz;
+                    --n_h;
+                } else {
+                    used2 += sz;
+                }
+            }
+            fprintf(stderr, "[load] RAM budget %.1f GB for host experts (%.1f GB wanted): %llu in RAM (%.2f GB), %zu zero-dup in dynamic VRAM, %llu cold-only on SSD (%.2f GB)\n",
+                    budget_gb, host_total / 1e9, (unsigned long long)n_h, used2 / 1e9, g.vcache_init_list.size(),
+                    (unsigned long long)n_cold_only, cold_only_bytes / 1e9);
+        }
+    }
     const uint64_t total_vram_arena = vb + dyn_bytes;
     g.peers.clear();
     g.peers.resize(g.peer_devs.size());
@@ -1220,6 +1409,10 @@ inline bool load_experts_tiered(GpuModel& g, const std::string& path, size_t vra
             if (g.d_sec4) { (void)hipFree(g.d_sec4); g.d_sec4 = nullptr; }
             for (auto* sl : g.vcache_slabs) if (sl) (void)hipFree(sl);
             g.vcache_slabs.clear();
+            g.vcache_slab_meta.clear();
+            g.vcache_slot_ptrs.clear();
+            g.vcache_slot_pool.clear();
+            g.vcache_init_list.clear();
             g.vcache_nslots = 0;
             for (auto& pr : g.peers) if (pr.d_sec4) { (void)hipSetDevice(pr.dev); (void)hipFree(pr.d_sec4); pr.d_sec4 = nullptr; }
             g.peers.clear();
@@ -1306,9 +1499,11 @@ inline bool load_experts_tiered(GpuModel& g, const std::string& path, size_t vra
     g.t_load_experts = now_s() - t0;
     if (g.peers.empty()) {
         const double ram_gb_shown = cpu_mode ? (double)(g.sec4_bytes > vb + cold_bytes ? g.sec4_bytes - vb - cold_bytes : 0) / 1e9 : hb / 1e9;
-        fprintf(stderr, "[load] experts 4-tier: %llu static VRAM (%.2f GB) + %d adaptive VRAM slots (%.2f GB) = %.2f GB VRAM, %llu in %s (%.2f GB), %llu on SSD (%.2f GB), %.1f s\n",
+        const uint64_t shown_ssd_n = n_cold_only ? n_cold_only : n_cold;
+        const double shown_ssd_gb = n_cold_only ? (cold_only_bytes / 1e9) : (cold_bytes / 1e9);
+        fprintf(stderr, "[load] experts 4-tier: %llu static VRAM (%.2f GB) + %d adaptive VRAM slots (%.2f GB) = %.2f GB VRAM, %llu in %s (%.2f GB), %llu cold-only on SSD (%.2f GB), %.1f s\n",
                 (unsigned long long)n_v, vb / 1e9, dyn_slots, dyn_bytes / 1e9, total_vram_arena / 1e9, (unsigned long long)n_h,
-                cpu_mode ? "RAM (CPU)" : "pinned host (GPU)", ram_gb_shown, (unsigned long long)n_cold, cold_bytes / 1e9, g.t_load_experts);
+                cpu_mode ? "RAM (CPU)" : "pinned host (GPU)", ram_gb_shown, (unsigned long long)shown_ssd_n, shown_ssd_gb, g.t_load_experts);
     } else {
         uint64_t tot_vram_b = vb, tot_vram_n = n_v;
         for (const auto& pr : g.peers) { tot_vram_b += pr.vram_bytes; tot_vram_n += pr.n_experts; }
@@ -1449,9 +1644,14 @@ inline bool load_gpu_model(GpuModel& g, const std::string& path, bool with_exper
         }
 #endif
     }
-    if (!g.rd.read_section(2, g.seed, err)) {
-        fprintf(stderr, "sec2: %s\n", err.c_str());
-        return false;
+    const char* ecm_env = getenv("HY4_ENGRAM_CACHE_MIB");
+    if (!(ecm_env && atof(ecm_env) <= 0.0)) {
+        if (!g.rd.read_section(2, g.seed, err)) {
+            fprintf(stderr, "sec2: %s\n", err.c_str());
+            return false;
+        }
+    } else {
+        g.seed.clear();
     }
 #ifdef STRATA_HY4_DISTRIBUTED
     if (g.expert_shard >= 0) {

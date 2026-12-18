@@ -58,7 +58,7 @@ public:
     int min_tokens = 1024;
     int ck_pos = -1;  // prompt-end ring copy of the resident sequence
 
-    static constexpr size_t ROW_B = (size_t)576 * 2, IVG_B = (size_t)256 * 2, POOL_B = (size_t)128 * 2;
+    static constexpr size_t IVG_B = (size_t)256 * 2, POOL_B = (size_t)128 * 2;
 
     ConvCache() = default;
     ConvCache(const ConvCache&) = delete;
@@ -85,6 +85,8 @@ public:
         model_ = base.substr(0, 255);
         nl_ = r.c.n_layers;
         if (nl_ > 64) return false;
+        kv_q8_ = r.kv_q8;
+        row_b_ = kv_q8_ ? (size_t)MLA_ROW_Q8_BYTES : ((size_t)576 * 2);
         ring_ = r.ring;
         window_ = r.c.window;
         swa_mask_ = 0;
@@ -169,7 +171,7 @@ public:
         CcEntry e;
         CcHeader& h = e.h;
         memset(&h, 0, sizeof h);
-        memcpy(h.magic, "H4CC0001", 8);
+        memcpy(h.magic, kv_q8_ ? "H4CC0002" : "H4CC0001", 8);
         h.hdr_bytes = sizeof(CcHeader);
         h.n_layers = nl_;
         h.ring = ring_;
@@ -203,7 +205,7 @@ public:
         if (ok && h.nring == 2) ok = wr(fd, ckbuf_, ring_set_bytes());
         for (int l = 0; ok && l < nl_; ++l) {
             if (swa(l)) continue;
-            ok = d2f(fd, r.kcache[l], (size_t)fwd * ROW_B) && d2f(fd, r.ivg[l], (size_t)fwd * IVG_B) && d2f(fd, r.pooled[l], (size_t)(fwd / 4 + 1) * POOL_B);
+            ok = d2f(fd, r.kcache[l], (size_t)fwd * row_b_) && d2f(fd, r.ivg[l], (size_t)fwd * IVG_B) && d2f(fd, r.pooled[l], (size_t)(fwd / 4 + 1) * POOL_B);
         }
         ok = close_fd(fd) && ok;
         std::error_code ec;
@@ -260,10 +262,10 @@ public:
                 rs += ring_b();
             }
         off += (uint64_t)h.nring * ring_set_bytes();
-        const size_t kvb = (size_t)h.ntok * ROW_B, ivb = (size_t)h.ntok * IVG_B, plb = (size_t)(h.ntok / 4 + 1) * POOL_B;
+        const size_t kvb = (size_t)h.ntok * row_b_, ivb = (size_t)h.ntok * IVG_B, plb = (size_t)(h.ntok / 4 + 1) * POOL_B;
         for (int l = 0; ok && l < nl_; ++l) {
             if (swa(l)) continue;
-            ok = f2d(fd, off, r.kcache[l], (size_t)s * ROW_B) && f2d(fd, off + kvb, r.ivg[l], (size_t)s * IVG_B) &&
+            ok = f2d(fd, off, r.kcache[l], (size_t)s * row_b_) && f2d(fd, off + kvb, r.ivg[l], (size_t)s * IVG_B) &&
                  f2d(fd, off + kvb + ivb, r.pooled[l], (size_t)(s / 4 + 1) * POOL_B);
             off += kvb + ivb + plb;
         }
@@ -288,6 +290,8 @@ private:
     std::string model_;
     uint64_t model_bytes_ = 0, swa_mask_ = 0;
     int nl_ = 0, ring_ = 0, window_ = 0, nswa_ = 0;
+    bool kv_q8_ = false;
+    size_t row_b_ = (size_t)576 * 2;
 
     static int popcnt64(uint64_t v) {
         int c = 0;
@@ -295,12 +299,12 @@ private:
         return c;
     }
     bool swa(int l) const { return (swa_mask_ >> l) & 1; }
-    size_t ring_b() const { return (size_t)ring_ * ROW_B; }
+    size_t ring_b() const { return (size_t)ring_ * row_b_; }
     size_t ring_set_bytes() const { return (size_t)nswa_ * ring_b(); }
     uint64_t file_bytes(const CcHeader& h) const {
         int nsp = h.n_layers - popcnt64(h.swa_mask);
         return sizeof(CcHeader) + (uint64_t)h.ntok * 4 + (uint64_t)h.nring * ring_set_bytes() +
-               (uint64_t)nsp * ((uint64_t)h.ntok * (ROW_B + IVG_B) + (uint64_t)(h.ntok / 4 + 1) * POOL_B);
+               (uint64_t)nsp * ((uint64_t)h.ntok * (row_b_ + IVG_B) + (uint64_t)(h.ntok / 4 + 1) * POOL_B);
     }
     uint64_t total() const {
         uint64_t t = 0;
@@ -431,7 +435,7 @@ private:
             if (fd < 0) continue;
             bool ok = rd(fd, 0, &e.h, sizeof e.h);
             const CcHeader& h = e.h;
-            ok = ok && memcmp(h.magic, "H4CC0001", 8) == 0 && h.hdr_bytes == sizeof(CcHeader) && h.n_layers == nl_ && h.ring == ring_ && h.window == window_ &&
+            ok = ok && memcmp(h.magic, kv_q8_ ? "H4CC0002" : "H4CC0001", 8) == 0 && h.hdr_bytes == sizeof(CcHeader) && h.n_layers == nl_ && h.ring == ring_ && h.window == window_ &&
                  h.swa_mask == swa_mask_ && h.model_bytes == model_bytes_ && strncmp(h.model, model_.c_str(), sizeof h.model) == 0 && h.ntok > 0 && h.nring >= 1 && h.nring <= 2;
             const auto fsz = std::filesystem::file_size(de.path(), ec);
             ok = ok && !ec && (uint64_t)fsz == file_bytes(h);

@@ -380,10 +380,22 @@ HY4_PUSH_AVX2
 
 static inline void store_qs(int8_t* base, int L, const int8_t* qs) {  // base = &xj[sb][0][0]
     const int h = L >> 1, g1 = L & 1;
-    for (int j = 0; j < 4; ++j) {
-        int8_t* dst = base + j * 64 + 32 * h + 8 * g1;
-        for (int k = 0; k < 16; ++k) dst[16 * (k >> 3) + (k & 7)] = qs[4 * k + j];
-    }
+    const __m256i tr = _mm256_load_si256((const __m256i*)kc2.tr8);
+    const __m256i t0 = _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i*)qs), tr);
+    const __m256i t1 = _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i*)(qs + 32)), tr);
+    const __m128i lo0 = _mm256_castsi256_si128(t0), hi0 = _mm256_extracti128_si256(t0, 1);
+    const __m128i lo1 = _mm256_castsi256_si128(t1), hi1 = _mm256_extracti128_si256(t1, 1);
+    const __m128i a01 = _mm_unpacklo_epi32(lo0, hi0), a23 = _mm_unpackhi_epi32(lo0, hi0);
+    const __m128i b01 = _mm_unpacklo_epi32(lo1, hi1), b23 = _mm_unpackhi_epi32(lo1, hi1);
+    int8_t* d = base + 32 * h + 8 * g1;
+    _mm_storel_epi64((__m128i*)(d), a01);
+    _mm_storel_epi64((__m128i*)(d + 16), b01);
+    _mm_storel_epi64((__m128i*)(d + 64), _mm_srli_si128(a01, 8));
+    _mm_storel_epi64((__m128i*)(d + 80), _mm_srli_si128(b01, 8));
+    _mm_storel_epi64((__m128i*)(d + 128), a23);
+    _mm_storel_epi64((__m128i*)(d + 144), b23);
+    _mm_storel_epi64((__m128i*)(d + 192), _mm_srli_si128(a23, 8));
+    _mm_storel_epi64((__m128i*)(d + 208), _mm_srli_si128(b23, 8));
 }
 static inline void store_scale(float* base, int L, float v) {  // base = xd[sb] / xs4[sb] (16 floats)
     float* d = base + 8 * (L >> 1) + 2 * (L & 1);
@@ -536,7 +548,7 @@ static inline void row_dot(const uint8_t* row, const ActRow* const* X, float* ou
     constexpr int SB = FmtInfo<FMT>::SB;
     __m256 facc[M];
     for (int t = 0; t < M; ++t) facc[t] = _mm256_setzero_ps();
-    const __m128 inv255 = _mm_set1_ps(255.0f);
+    const __m128 inv255 = _mm_set1_ps(1.0f / 255.0f);
     const __m256 halfv = _mm256_set1_ps(FmtInfo<FMT>::HALF);
     const __m256i ones = _mm256_set1_epi16(1);
     for (int s = 0; s < 6; ++s) {
@@ -545,8 +557,8 @@ static inline void row_dot(const uint8_t* row, const ActRow* const* X, float* ou
         uint32_t u32;
         std::memcpy(&dh, blk, 2);
         std::memcpy(&u32, blk + 2, 4);
-        // eff_g = D * (u_g / 255) exactly as in sk_codecs (float division, then multiply)
-        __m128 u4 = _mm_div_ps(_mm_cvtepi32_ps(_mm_cvtepu8_epi32(_mm_cvtsi32_si128((int)u32))), inv255);
+        // eff_g = D * (u_g * (1/255)) matching GPU sk_eff/raw_eff (4-cycle mul vs 11-cycle div)
+        __m128 u4 = _mm_mul_ps(_mm_cvtepi32_ps(_mm_cvtepu8_epi32(_mm_cvtsi32_si128((int)u32))), inv255);
 #ifdef _MSC_VER
         u4 = _mm_mul_ps(u4, _mm_set1_ps(_mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int)dh)))));
 #else
@@ -758,7 +770,7 @@ static inline void row_dot(const uint8_t* row, const ActRow* const* X, float* ou
     constexpr int SB = FmtInfo<FMT>::SB;
     __m256 facc[M];
     for (int t = 0; t < M; ++t) facc[t] = _mm256_setzero_ps();
-    const __m128 inv255 = _mm_set1_ps(255.0f);
+    const __m128 inv255 = _mm_set1_ps(1.0f / 255.0f);
     const __m256 halfv = _mm256_set1_ps(FmtInfo<FMT>::HALF);
     for (int s = 0; s < 6; ++s) {
         const uint8_t* blk = row + (size_t)s * SB;
@@ -766,7 +778,7 @@ static inline void row_dot(const uint8_t* row, const ActRow* const* X, float* ou
         uint32_t u32;
         std::memcpy(&dh, blk, 2);
         std::memcpy(&u32, blk + 2, 4);
-        __m128 u4 = _mm_div_ps(_mm_cvtepi32_ps(_mm_cvtepu8_epi32(_mm_cvtsi32_si128((int)u32))), inv255);
+        __m128 u4 = _mm_mul_ps(_mm_cvtepi32_ps(_mm_cvtepu8_epi32(_mm_cvtsi32_si128((int)u32))), inv255);
 #ifdef _MSC_VER
         u4 = _mm_mul_ps(u4, _mm_set1_ps(_mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int)dh)))));
 #else
@@ -1784,6 +1796,7 @@ bool CpuExperts::Impl::load(const std::string& path, int n_threads, const std::v
         const DirE& d = dir[i];
         Rec& r = recs[(size_t)(i / E) * E + d.expert_id];
         r.body = arena + slot[i];
+        r.file_off = s4_off + d.body_off;
         r.dn_off = d.dn_off;
         r.body_bytes = d.body_bytes;
         r.gu = d.gu;
@@ -1811,7 +1824,8 @@ bool CpuExperts::Impl::load(const std::string& path, int n_threads, const std::v
         size_t okb = 0, badb = 0;
         const double tc0 = now_s();
         const char* ce = std::getenv("STRATA_CPUEXP_COLLAPSE");
-        if (ce && ce[0] == '1') {
+        const bool do_collapse = !(ce && ce[0] == '0');
+        if (do_collapse) {
             const size_t CH = 64u << 20;
             for (size_t off = 0; off < arena_size; off += CH) {
                 const size_t len = std::min(CH, arena_size - off) & ~(size_t)((2u << 20) - 1);
@@ -1821,7 +1835,7 @@ bool CpuExperts::Impl::load(const std::string& path, int n_threads, const std::v
             }
         }
         std::fprintf(stderr, "[cpuexp] THP: AnonHugePages %.2f GB -> %.2f GB of %.2f GB arena (collapse %s: %zu MiB ok, %zu MiB failed, %.1f s)\n",
-                     before / 1048576.0, anon_huge_kb() / 1048576.0, arena_size / 1073741824.0, (ce && ce[0] == '1') ? "on" : "off", okb >> 20, badb >> 20, now_s() - tc0);
+                     before / 1048576.0, anon_huge_kb() / 1048576.0, arena_size / 1073741824.0, do_collapse ? "on" : "off", okb >> 20, badb >> 20, now_s() - tc0);
     }
 #endif
     t_load = now_s() - t0;
@@ -2557,6 +2571,13 @@ void CpuExperts::Impl::cold_advance(int w) {
         cur_a0 = 0;
         cur_a1 = nA;
         wave_finished = false;
+        // Wait for gate+up readiness on any in-flight prefetch slots promoted into wave 0!
+        for (int a = 0; a < nA; ++a) {
+            const int sl = act_slot[a];
+            if (sl >= 0) {
+                if (auto* stp = cs->sched.slot_state(sl)) stp->wait_gate_up();
+            }
+        }
         return;
     }
     {
@@ -3196,6 +3217,196 @@ void CpuExperts::drop_stale_cold(int current_layer) {
     Impl& I = *p_;
     if (!I.cs) return;
     I.cs->sched.drop_stale(current_layer, I.cs->gen);
+}
+
+bool CpuExperts::expert_file_info(int layer, int expert, uint64_t& file_off, uint32_t& body_bytes, uint32_t& dn_off, int& gu_code, int& dn_code) const {
+    const Impl& I = *p_;
+    if (layer < 0 || layer >= I.nlayers || expert < 0 || expert >= E) return false;
+    const Rec& r = I.recs[(size_t)layer * E + expert];
+    if (!r.body && !r.cold) return false;
+    file_off = r.file_off;
+    body_bytes = r.body_bytes;
+    dn_off = r.dn_off;
+    gu_code = r.gu;
+    dn_code = r.dn;
+    return body_bytes > 0;
+}
+
+bool CpuExperts::copy_cold_if_cached(int layer, int expert, uint8_t* dst, size_t cap, uint32_t& out_bytes) const {
+    Impl& I = *p_;
+    out_bytes = 0;
+    if (!dst || !I.cs || layer < 0 || layer >= I.nlayers || expert < 0 || expert >= E) return false;
+    const Rec& r = I.recs[(size_t)layer * E + expert];
+    if (!r.cold || r.body_bytes == 0 || (size_t)r.body_bytes > cap) return false;
+    int hit_slot = -1;
+    {
+        std::lock_guard<std::mutex> lk(I.cs->slot_mu);
+        auto it = I.cs->where.find((int64_t)layer * E + expert);
+        if (it != I.cs->where.end()) {
+            const int s = it->second;
+            if (I.cs->slots[s].io_active == 0) {
+                I.cs->slots[s].pin++;
+                I.cs->slots[s].tick = ++I.cs->tick;
+                hit_slot = s;
+            }
+        }
+    }
+    if (hit_slot < 0) return false;
+    std::memcpy(dst, I.cs->mem + (size_t)hit_slot * I.cs->slot_bytes, r.body_bytes);
+    {
+        std::lock_guard<std::mutex> lk(I.cs->slot_mu);
+        I.cs->slots[hit_slot].pin--;
+    }
+    out_bytes = r.body_bytes;
+    return true;
+}
+
+bool CpuExperts::read_cold_direct(int layer, int expert, uint8_t* dst, size_t cap, uint32_t& out_bytes) const {
+    Impl& I = *p_;
+    out_bytes = 0;
+    if (!dst || layer < 0 || layer >= I.nlayers || expert < 0 || expert >= E) return false;
+    const Rec& r = I.recs[(size_t)layer * E + expert];
+    if (r.body) {
+        if ((size_t)r.body_bytes > cap) return false;
+        std::memcpy(dst, r.body, r.body_bytes);
+        out_bytes = r.body_bytes;
+        return true;
+    }
+    if (!r.cold || r.body_bytes == 0) return false;
+    const size_t alen = ((size_t)r.body_bytes + 4095u) & ~(size_t)4095u;
+    if (alen > cap) return false;
+    if (I.cs) {
+        int hit_slot = -1;
+        {
+            std::lock_guard<std::mutex> lk(I.cs->slot_mu);
+            auto it = I.cs->where.find((int64_t)layer * E + expert);
+            if (it != I.cs->where.end()) {
+                const int s = it->second;
+                if (I.cs->slots[s].io_active == 0) {
+                    I.cs->slots[s].pin++;
+                    I.cs->slots[s].tick = ++I.cs->tick;
+                    hit_slot = s;
+                }
+            }
+        }
+        if (hit_slot >= 0) {
+            std::memcpy(dst, I.cs->mem + (size_t)hit_slot * I.cs->slot_bytes, r.body_bytes);
+            {
+                std::lock_guard<std::mutex> lk(I.cs->slot_mu);
+                I.cs->slots[hit_slot].pin--;
+            }
+            out_bytes = r.body_bytes;
+            return true;
+        }
+        const size_t align = std::max<size_t>(4096u, I.cs->sector_align);
+        const size_t alen_s = ((size_t)r.body_bytes + align - 1u) & ~(align - 1u);
+        if (alen_s <= cap && (((uintptr_t)dst & (align - 1u)) == 0) && I.cs->read_chunk(r.file_off, dst, alen_s)) {
+            out_bytes = r.body_bytes;
+            return true;
+        }
+    }
+    hy4::AlignedFile f;
+    const bool unbuf = (((uintptr_t)dst & 4095u) == 0);
+    if (!f.open(I.path, unbuf)) return false;
+    const size_t got = f.read_at(r.file_off, dst, unbuf ? alen : (size_t)r.body_bytes);
+    if (got < (size_t)r.body_bytes) return false;
+    out_bytes = r.body_bytes;
+    return true;
+}
+
+int CpuExperts::swap_in_place_batch(const std::vector<std::tuple<int, int, int>>& swaps, std::vector<uint8_t>& ok_mask) {
+    Impl& I = *p_;
+    ok_mask.assign(swaps.size(), 0);
+    if (swaps.empty() || !I.arena) return 0;
+    wait();
+    if (I.cs) I.cs->sched.drop_stale(I.nlayers + 1, I.cs->gen);
+    auto al = [](size_t x) { return (x + 4095u) & ~(size_t)4095u; };
+    struct Task {
+        size_t idx;
+        int layer, ram_e, ssd_e;
+        uint8_t* dst;
+        uint64_t file_off;
+        size_t rd_bytes;
+        bool done_from_cache;
+    };
+    std::vector<Task> tasks;
+    tasks.reserve(swaps.size());
+    std::vector<uint8_t> seen_ram((size_t)I.nlayers * E, 0), seen_ssd((size_t)I.nlayers * E, 0);
+    for (size_t i = 0; i < swaps.size(); ++i) {
+        const int l = std::get<0>(swaps[i]);
+        const int re = std::get<1>(swaps[i]);
+        const int se = std::get<2>(swaps[i]);
+        if (l < 0 || l >= I.nlayers || re < 0 || re >= E || se < 0 || se >= E || re == se) continue;
+        const size_t ri = (size_t)l * E + re, si = (size_t)l * E + se;
+        if (seen_ram[ri] || seen_ssd[si]) continue;
+        const Rec& rc = I.recs[ri];
+        const Rec& rh = I.recs[si];
+        if (!rc.body || rh.body || !rh.cold || rc.file_off == 0) continue;
+        if (al(rh.body_bytes) > al(rc.body_bytes)) continue;
+        seen_ram[ri] = 1;
+        seen_ssd[si] = 1;
+        Task tk{i, l, re, se, const_cast<uint8_t*>(rc.body), rh.file_off, al(rh.body_bytes), false};
+        if (I.cs) {
+            std::lock_guard<std::mutex> lk(I.cs->slot_mu);
+            auto it = I.cs->where.find((int64_t)si);
+            if (it != I.cs->where.end()) {
+                const int s = it->second;
+                if (I.cs->slots[s].io_active == 0) {
+                    std::memcpy(tk.dst, I.cs->mem + (size_t)s * I.cs->slot_bytes, rh.body_bytes);
+                    I.cs->where.erase(it);
+                    I.cs->slots[s].key = -1;
+                    I.cs->slots[s].pin = 0;
+                    tk.done_from_cache = true;
+                }
+            }
+        }
+        tasks.push_back(tk);
+    }
+    if (tasks.empty()) return 0;
+    std::vector<size_t> io_list;
+    io_list.reserve(tasks.size());
+    for (size_t k = 0; k < tasks.size(); ++k)
+        if (!tasks[k].done_from_cache) io_list.push_back(k);
+    std::vector<uint8_t> read_ok(tasks.size(), 0);
+    for (size_t k = 0; k < tasks.size(); ++k)
+        if (tasks[k].done_from_cache) read_ok[k] = 1;
+    if (!io_list.empty()) {
+        // Sort by file_off for NVMe locality
+        std::sort(io_list.begin(), io_list.end(), [&](size_t a, size_t b) { return tasks[a].file_off < tasks[b].file_off; });
+        hy4::AlignedFile f;
+        if (f.open(I.path, true)) {
+            std::atomic<size_t> next{0};
+            const int nt = (int)std::min<size_t>(8, io_list.size());
+            auto worker = [&]() {
+                for (;;) {
+                    const size_t pos = next.fetch_add(1, std::memory_order_relaxed);
+                    if (pos >= io_list.size()) break;
+                    const size_t k = io_list[pos];
+                    const Task& tk = tasks[k];
+                    const size_t got = f.read_at(tk.file_off, tk.dst, tk.rd_bytes);
+                    if (got >= tk.rd_bytes || tk.file_off + got >= f.size()) read_ok[k] = 1;
+                }
+            };
+            std::vector<std::thread> th;
+            for (int t = 1; t < nt; ++t) th.emplace_back(worker);
+            worker();
+            for (auto& t : th) t.join();
+        }
+    }
+    int done = 0;
+    for (size_t k = 0; k < tasks.size(); ++k) {
+        if (!read_ok[k]) continue;
+        const Task& tk = tasks[k];
+        Rec& rc = I.recs[(size_t)tk.layer * E + tk.ram_e];
+        Rec& rh = I.recs[(size_t)tk.layer * E + tk.ssd_e];
+        rh.body = tk.dst;
+        rh.cold = false;
+        rc.body = nullptr;
+        rc.cold = true;
+        ok_mask[tk.idx] = 1;
+        ++done;
+    }
+    return done;
 }
 
 }  // namespace hy4

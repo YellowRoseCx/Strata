@@ -432,7 +432,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
         if (has_images) {
             std::string ierr;
             venc.cancel = &in.stop;
-            r.vcache_release_vram(1280ull << 20);  // reclaim ~1.25 GiB from tail vcache slabs for vision weights + encode scratch
+            r.vcache_release_vram(vision_need_vram(recs));  // reclaim enough tail vcache slabs for vision weights + full image workspace (never OOM to slow CPU encoder)
             if (!venc.load(o.vision, ierr) || !vctx.setup(venc, r.st, q.ids, recs, r.Tc, ierr)) {
                 venc.unload();
                 if (in.stop.load()) {
@@ -543,7 +543,8 @@ inline int hy4_serve_main(const ServeOpts& o) {
         // the logits of the last prompt position are on the device now
         const bool greedy_fast = q.s.greedy() && !q.s.penalties();
         bool first = true;
-        const bool spec_path = use_spec && limit > 0;
+        // DFly2's 5-layer drafter has no 3D mRoPE delta and Tree-8 verify skips vis->fix_k/fix_q, corrupting KV on image prompts.
+        const bool spec_path = use_spec && limit > 0 && !has_images;
         if (spec_path) {
             // DFly2 lossless greedy + exact probabilistic rejection sampling: tokens are emitted as they are accepted
             std::string fin, e2;

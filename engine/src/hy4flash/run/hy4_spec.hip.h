@@ -307,7 +307,7 @@ public:
                     HCK(hipMemcpyAsync((char*)dummy + dummy_bytes, dummy, dummy_bytes, hipMemcpyDeviceToDevice, r.st));
                     HCK(hipStreamSynchronize(r.st));
                 }
-            } else if (!d.draft_tree(a, tok[a], Kd, tr, node_conf, node_reach, samp, &tok, rng, prob_mode ? &node_qdist : nullptr, ecut, cfg.tree && !cfg.sabotage, pcal_fn)) {
+            } else if (!d.draft_tree(a, tok[a], Kd, tr, node_conf, node_reach, samp, &tok, rng, prob_mode ? &node_qdist : nullptr, ecut, cfg.tree && !cfg.sabotage && !(r.vis && r.vis->active()), pcal_fn)) {
                 finish = "error";
                 err = "draft failed";
                 break;

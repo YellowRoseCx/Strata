@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace hy4 {
@@ -68,6 +69,15 @@ public:
     //      STRATA_CPUEXP_COLD_IO = direct (default) | buffered (page cache kept, for warm-cache runs) | fadvise (buffered + DONTNEED).
     bool set_cold_experts(const std::vector<std::vector<bool>>& cold, std::string& err);
     bool cold_expert(int layer, int expert) const;
+    // File offset & metadata for a cold (or resident) expert body (4 KiB aligned in the .strata file).
+    bool expert_file_info(int layer, int expert, uint64_t& file_off, uint32_t& body_bytes, uint32_t& dn_off, int& gu_code, int& dn_code) const;
+    // Non-blocking copy of a cold expert if already complete in ColdStore's RAM LRU cache (zero disk I/O).
+    bool copy_cold_if_cached(int layer, int expert, uint8_t* dst, size_t cap, uint32_t& out_bytes) const;
+    // Read a cold expert directly into dst (checked against ColdStore cache first, else O_DIRECT pread when 4 KiB aligned).
+    bool read_cold_direct(int layer, int expert, uint8_t* dst, size_t cap, uint32_t& out_bytes) const;
+    // Parallel in-place swap of (layer, cold_ram_expert, hot_ssd_expert) directly inside the pinned RAM arena (zero realloc/re-pin).
+    // Returns number of completed swaps and sets ok_mask[i] = 1 for each completed swap.
+    int swap_in_place_batch(const std::vector<std::tuple<int, int, int>>& swaps, std::vector<uint8_t>& ok_mask);
     /// Enqueue speculative 512 KiB chunked NVMe prefetches for predicted cold experts of a future layer (L+1, L+2).
     void prefetch_cold(int layer, const int32_t* experts, int n);
     /// Drop stale unstarted/in-flight cold prefetches for layers older than `current_layer`.
