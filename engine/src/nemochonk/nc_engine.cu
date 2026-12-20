@@ -152,11 +152,13 @@ struct MoeLayerWeights {
     const NcGgufDir* gguf_src = nullptr;
 
     // Variable-size contiguous host RAM arena holding experts (MXFP4, K-quant, or S4_K/S3_K/S2_K)
+    static constexpr size_t kNoHostSlot = ~size_t(0);
     std::unique_ptr<uint8_t[]> host_arena;
     size_t host_arena_bytes = 0;
     std::string ckpt_prefix;
     std::vector<HostExpertSlice> slices; // size 512
     bool pinned_mxfp4_no_host = false;
+    bool exclusive_ram = false;          // VRAM & host_arena are disjoint; LRU promotions swap-on-evict via h_evict_ring
 
     // GPU VRAM resident pool for MXFP4 or K-quant experts (each slot = m.eb.total() bytes)
     uint8_t* d_expert_pool = nullptr;
@@ -182,6 +184,9 @@ struct MoeLayerWeights {
     int  promo_count = 0;
     int  promo_cands[MAX_PROMO_BATCH] = {};
     int  promo_slots[MAX_PROMO_BATCH] = {};
+    int  promo_old_e[MAX_PROMO_BATCH] = {};
+    size_t promo_host_off[MAX_PROMO_BATCH] = {};
+    int  promo_ring_idx[MAX_PROMO_BATCH] = {};
     cudaEvent_t promo_ev = nullptr;
 
     const uint8_t* host_w1_p(int e) const { return host_arena.get() + slices[(size_t)e].w1_off; }
@@ -272,7 +277,7 @@ struct alignas(16) GpuGroupPacket {
 };
 
 struct GpuCtx {
-    static constexpr int PROMO_RING    = 8;
+    static constexpr int PROMO_RING    = 16;
     static constexpr int SINGLE_D2H_MAX_T = 6;
     static constexpr int TASK_PKT_RING = 32;
     static constexpr int GROUP_PKT_RING = 32;
@@ -300,11 +305,16 @@ struct GpuCtx {
     size_t max_deq_elems = 0;
     size_t max_linear_elems = 0;
     size_t max_linear_io = 0;
+    size_t max_f16_io = 0;
+    size_t max_f32_io = 0;
 
-    // Pinned host staging ring for truly non-blocking PCIe H2D LRU promotions on copy_stream
-    uint8_t*    h_promo_ring[PROMO_RING] = {};
-    cudaEvent_t promo_ring_ev[PROMO_RING] = {};
-    int         promo_ring_cur = 0;
+    // Pinned host staging ring for truly non-blocking PCIe H2D/D2H LRU swap-on-evict on copy_stream
+    uint8_t*         h_promo_ring[PROMO_RING] = {};
+    uint8_t*         h_evict_ring[PROMO_RING] = {};
+    cudaEvent_t      promo_ring_ev[PROMO_RING] = {};
+    bool             evict_ring_busy[PROMO_RING] = {};
+    MoeLayerWeights* evict_ring_owner[PROMO_RING] = {};
+    int              promo_ring_cur = 0;
 
     // Ping-pong PCIe staging buffers for GPU prefill of cold host-RAM experts (sm_80+, auto-gated by H2D BW)
     static constexpr int COLD_STAGE_BUFS = 2;
@@ -462,6 +472,9 @@ struct GpuCtx {
         for (int i = 0; i < PROMO_RING; ++i) {
             if (promo_ring_ev[i]) { cudaEventDestroy(promo_ring_ev[i]); promo_ring_ev[i] = nullptr; }
             if (h_promo_ring[i])  { cudaFreeHost(h_promo_ring[i]); h_promo_ring[i] = nullptr; }
+            if (h_evict_ring[i])  { cudaFreeHost(h_evict_ring[i]); h_evict_ring[i] = nullptr; }
+            evict_ring_busy[i] = false;
+            evict_ring_owner[i] = nullptr;
         }
         for (int i = 0; i < COLD_STAGE_BUFS; ++i) {
             if (ev_cold_copy[i])    { cudaEventDestroy(ev_cold_copy[i]); ev_cold_copy[i] = nullptr; }
@@ -1370,10 +1383,15 @@ struct NcEngine::Impl {
         m.peer_expert_to_slot.assign((size_t)E, -1);
         m.peer_slot_to_expert.assign((size_t)m.peer_vram_slots, -1);
 
-        // Permanently pinned if either ALL MXFP4 experts fit in GPU0+Peer VRAM or LRU promotion is disabled (unless elastic!)
-        const bool skip_host_for_vram = (g.elastic_exp_vmm.chunks() == 0) &&
+        // Permanently pinned if either ALL MXFP4 experts fit in GPU0+Peer VRAM or LRU promotion is disabled (unless elastic!).
+        // Even when dynamic LRU promotion is enabled, keep VRAM and host_arena disjoint (exclusive_ram) whenever
+        // non-elastic: promotions swap evicted VRAM experts back into the promoted expert's freed host_arena slot,
+        // eliminating ~5-7+ GiB of duplicate DDR4 host RAM.
+        const bool no_promo = (g.elastic_exp_vmm.chunks() == 0) &&
             ((m.vram_slots + m.peer_vram_slots >= (int)mxfp4_ids.size()) || (promote_thresh <= 0));
-        m.pinned_mxfp4_no_host = skip_host_for_vram;
+        m.pinned_mxfp4_no_host = no_promo;
+        m.exclusive_ram = (g.elastic_exp_vmm.chunks() == 0) && (m.vram_slots > 0);
+        const bool skip_host_for_vram = m.exclusive_ram || no_promo;
 
         std::vector<bool> in_vram((size_t)E, false);
         std::vector<bool> in_peer((size_t)E, false);
@@ -1398,7 +1416,7 @@ struct NcEngine::Impl {
         for (int e = 0; e < E; ++e) {
             auto& sl = m.slices[(size_t)e];
             if (in_peer[(size_t)e] || (in_vram[(size_t)e] && skip_host_for_vram)) {
-                sl.w1_off = sl.s1_off = sl.w2_off = sl.s2_off = 0;
+                sl.w1_off = sl.s1_off = sl.w2_off = sl.s2_off = MoeLayerWeights::kNoHostSlot;
                 continue;
             }
             if (sl.fmt == ExpertFmt::MXFP4) {
@@ -1635,7 +1653,11 @@ struct NcEngine::Impl {
         if (!out.raw) return false;
         NC_CUDA_CHECK(cudaMemcpy(out.raw, buf.data(), nb, cudaMemcpyHostToDevice));
         if (nc_qtype_is_kquant(qt)) kquant_linear_count++;
-        if (track_prefill_deq) g.max_deq_elems = std::max(g.max_deq_elems, (size_t)N * (size_t)K);
+        if (track_prefill_deq) {
+            g.max_deq_elems = std::max(g.max_deq_elems, (size_t)N * (size_t)K);
+            if (qt == NcQuantType::F16) g.max_f16_io = std::max(g.max_f16_io, (size_t)(N + K));
+            if (qt == NcQuantType::F32) g.max_f32_io = std::max(g.max_f32_io, (size_t)(N + K));
+        }
         return true;
     }
     bool gguf_upload_linear(GpuCtx& g, const std::string& name, int N, int K, NcLinearWeight& out,
@@ -1688,6 +1710,8 @@ struct NcEngine::Impl {
             NC_CUDA_CHECK(cudaMemcpy(out.raw, buf.data(), total_b, cudaMemcpyHostToDevice));
             if (nc_qtype_is_kquant(qt)) kquant_linear_count += (int)items.size();
             g.max_deq_elems = std::max(g.max_deq_elems, (size_t)total_N * (size_t)K);
+            if (qt == NcQuantType::F16) g.max_f16_io = std::max(g.max_f16_io, (size_t)(total_N + K));
+            if (qt == NcQuantType::F32) g.max_f32_io = std::max(g.max_f32_io, (size_t)(total_N + K));
         }
         stacked = true;
         return true;
@@ -1924,9 +1948,11 @@ struct NcEngine::Impl {
         m.peer_expert_to_slot.assign((size_t)E, -1);
         m.peer_slot_to_expert.assign((size_t)m.peer_vram_slots, -1);
 
-        const bool skip_host_for_vram = (g.elastic_exp_vmm.chunks() == 0) &&
+        const bool no_promo = (g.elastic_exp_vmm.chunks() == 0) &&
             ((m.vram_slots + m.peer_vram_slots >= E) || (promote_thresh <= 0));
-        m.pinned_mxfp4_no_host = skip_host_for_vram;
+        m.pinned_mxfp4_no_host = no_promo;
+        m.exclusive_ram = (g.elastic_exp_vmm.chunks() == 0) && (m.vram_slots > 0);
+        const bool skip_host_for_vram = m.exclusive_ram || no_promo;
 
         std::vector<bool> in_vram((size_t)E, false);
         std::vector<bool> in_peer((size_t)E, false);
@@ -1950,7 +1976,7 @@ struct NcEngine::Impl {
         for (int e = 0; e < E; ++e) {
             auto& sl = m.slices[(size_t)e];
             if (in_peer[(size_t)e] || (in_vram[(size_t)e] && skip_host_for_vram)) {
-                sl.w1_off = sl.s1_off = sl.w2_off = sl.s2_off = 0;
+                sl.w1_off = sl.s1_off = sl.w2_off = sl.s2_off = MoeLayerWeights::kNoHostSlot;
                 continue;
             }
             sl.w1_off = cur_off;
@@ -2262,19 +2288,43 @@ struct NcEngine::Impl {
         return (((size_t)T * (size_t)K * sizeof(float)) + 63u) & ~63u;
     }
 
-    // Commit completed async copy_stream LRU promotion batch (non-blocking poll, zero g.stream stall!)
-    void commit_moe_promotions(MoeLayerWeights& m) {
-        if (m.promo_in_flight && m.promo_ev != nullptr && cudaEventQuery(m.promo_ev) == cudaSuccess) {
-            for (int pi = 0; pi < m.promo_count; ++pi) {
-                int c = m.promo_cands[pi];
-                int sl = m.promo_slots[pi];
-                m.expert_to_slot[(size_t)c] = sl;
-                m.slot_to_expert[(size_t)sl] = c;
-                m.slot_last_use[(size_t)sl]  = ++m.lru_clock;
-            }
-            m.promo_in_flight = false;
-            m.promo_count = 0;
+    // Commit completed async copy_stream LRU promotion batch (and land evicted experts back into host_arena under exclusive_ram)
+    void commit_moe_promotions(GpuCtx& g, MoeLayerWeights& m) {
+        if (!m.promo_in_flight || m.promo_ev == nullptr) return;
+        cudaError_t qst = cudaEventQuery(m.promo_ev);
+        if (qst != cudaSuccess) {
+            if (!m.exclusive_ram) return;
+            // Exclusive-RAM swap-on-evict: wait for copy_stream D2H+H2D so the evicted expert is landed in host_arena
+            // before this layer's router can dispatch to it. In normal multi-layer decode/prefill this is already done.
+            cudaEventSynchronize(m.promo_ev);
         }
+        for (int pi = 0; pi < m.promo_count; ++pi) {
+            const int c = m.promo_cands[pi];
+            const int sl = m.promo_slots[pi];
+            if (m.exclusive_ram) {
+                const int old_e = m.promo_old_e[pi];
+                const size_t host_off = m.promo_host_off[pi];
+                const int ri = m.promo_ring_idx[pi];
+                if (old_e >= 0 && host_off != MoeLayerWeights::kNoHostSlot &&
+                    ri >= 0 && ri < GpuCtx::PROMO_RING && g.h_evict_ring[ri] != nullptr) {
+                    std::memcpy(m.host_arena.get() + host_off, g.h_evict_ring[ri], m.eb.total());
+                    auto& osl = m.slices[(size_t)old_e];
+                    osl.w1_off = host_off;
+                    osl.s1_off = host_off + m.eb.w1_packed;
+                    osl.w2_off = host_off + m.eb.w1_packed + m.eb.w1_scale;
+                    osl.s2_off = host_off + m.eb.w1_packed + m.eb.w1_scale + m.eb.w2_packed;
+                    auto& csl = m.slices[(size_t)c];
+                    csl.w1_off = csl.s1_off = csl.w2_off = csl.s2_off = MoeLayerWeights::kNoHostSlot;
+                    g.evict_ring_busy[ri] = false;
+                    g.evict_ring_owner[ri] = nullptr;
+                }
+            }
+            m.expert_to_slot[(size_t)c] = sl;
+            m.slot_to_expert[(size_t)sl] = c;
+            m.slot_last_use[(size_t)sl]  = ++m.lru_clock;
+        }
+        m.promo_in_flight = false;
+        m.promo_count = 0;
     }
 
     // Phase 1 (100% async, ZERO host sync!): queue router + latent down_proj + D2H copies + ev_router
@@ -2286,7 +2336,7 @@ struct NcEngine::Impl {
         const int K = cfg.num_experts_per_tok;
 
         // Host-side; inside a --cuda-graph capture the caller commits before the graph launch (a capture may not query events).
-        if (!capturing) commit_moe_promotions(m);
+        if (!capturing) commit_moe_promotions(g, m);
 
         const bool single_d2h = (T <= GpuCtx::SINGLE_D2H_MAX_T && K <= GpuTaskPacket::MAX_K && g.d_router_d2h != nullptr);
         const size_t ids_b = single_d2h ? single_d2h_ids_bytes(T, K) : 0u;
@@ -2962,12 +3012,33 @@ struct NcEngine::Impl {
             for (int ci = 0; ci < max_b; ++ci) {
                 int cand = plan.promote_candidates[(size_t)ci];
                 if (m.expert_to_slot[(size_t)cand] >= 0) continue;
-                int ri = g.promo_ring_cur;
-                if (g.h_promo_ring[ri] == nullptr || cudaEventQuery(g.promo_ring_ev[ri]) != cudaSuccess) break;
+                const size_t cand_off = m.slices[(size_t)cand].w1_off;
+                if (m.exclusive_ram && cand_off == MoeLayerWeights::kNoHostSlot) continue;
+
+                // Acquire a free ring slot; opportunistically commit finished earlier-layer swaps to reclaim evict slots!
+                int ri = -1;
+                for (int step = 0; step < GpuCtx::PROMO_RING; ++step) {
+                    int try_ri = (g.promo_ring_cur + step) % GpuCtx::PROMO_RING;
+                    if (g.h_promo_ring[try_ri] == nullptr) continue;
+                    if (g.evict_ring_busy[try_ri]) {
+                        MoeLayerWeights* owner = g.evict_ring_owner[try_ri];
+                        if (owner != nullptr && owner != &m && owner->promo_in_flight &&
+                            owner->promo_ev != nullptr && cudaEventQuery(owner->promo_ev) == cudaSuccess) {
+                            commit_moe_promotions(g, *owner);
+                        }
+                    }
+                    if (!g.evict_ring_busy[try_ri] && cudaEventQuery(g.promo_ring_ev[try_ri]) == cudaSuccess) {
+                        ri = try_ri;
+                        break;
+                    }
+                }
+                if (ri < 0) break;
+
                 int victim_slot = -1;
                 uint64_t best_ts = UINT64_MAX;
                 for (int sl = 0; sl < m.vram_slots; ++sl) {
                     if (m.slot_to_expert[(size_t)sl] < 0) {
+                        if (m.exclusive_ram) continue;
                         bool already_claimed = false;
                         for (int pi = 0; pi < launched; ++pi) {
                             if (m.promo_slots[pi] == sl) { already_claimed = true; break; }
@@ -2983,16 +3054,30 @@ struct NcEngine::Impl {
                 }
                 if (victim_slot < 0) break;
                 int old_e = m.slot_to_expert[(size_t)victim_slot];
+                if (m.exclusive_ram && (old_e < 0 || g.h_evict_ring[ri] == nullptr)) break;
+
                 if (old_e >= 0) m.expert_to_slot[(size_t)old_e] = -1;
                 m.slot_to_expert[(size_t)victim_slot] = -1;
                 std::memcpy(g.h_promo_ring[ri], m.host_w1_p(cand), m.eb.total());
+                if (m.exclusive_ram && old_e >= 0) {
+                    cudaMemcpyAsync(g.h_evict_ring[ri],
+                                    m.gpu_slot_base(victim_slot, m.eb), m.eb.total(),
+                                    cudaMemcpyDeviceToHost, g.copy_stream);
+                }
                 cudaMemcpyAsync(m.gpu_slot_base(victim_slot, m.eb),
                                 g.h_promo_ring[ri], m.eb.total(),
                                 cudaMemcpyHostToDevice, g.copy_stream);
                 cudaEventRecord(g.promo_ring_ev[ri], g.copy_stream);
                 g.promo_ring_cur = (ri + 1) % GpuCtx::PROMO_RING;
+                if (m.exclusive_ram && old_e >= 0) {
+                    g.evict_ring_busy[ri] = true;
+                    g.evict_ring_owner[ri] = &m;
+                }
                 m.promo_cands[launched] = cand;
                 m.promo_slots[launched] = victim_slot;
+                m.promo_old_e[launched] = old_e;
+                m.promo_host_off[launched] = cand_off;
+                m.promo_ring_idx[launched] = ri;
                 m.expert_hits[(size_t)cand] = 0;
                 ++launched;
                 stats.lru_promotions++;
@@ -3768,12 +3853,13 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         size_t need = 0;
         const size_t max_q = std::max(g.max_fp8_elems, g.max_deq_elems);
         const size_t f32_io_need = (size_t)2 * (size_t)Tmax * g.max_linear_io;
+        const size_t bf16_tc_io_need = std::max((size_t)Tmax * g.max_f16_io, (size_t)2 * (size_t)Tmax * g.max_f32_io);
         if (nc_use_fp32_prefill(g.dev_id)) {
             need = (std::max(g.max_linear_elems, max_q) + (size_t)Tmax * g.max_linear_io) * 2u;
         } else if (!g.has_bf16_tc) {
             need = std::max(std::max(g.max_linear_elems, max_q) + (size_t)Tmax * g.max_linear_io, f32_io_need);
-        } else if (max_q > 0) {
-            need = std::max(max_q, f32_io_need);
+        } else if (max_q > 0 || bf16_tc_io_need > 0) {
+            need = std::max(max_q, bf16_tc_io_need);
         }
         if (need > 0) {
             if (!(g.d_fp8_deq = g.dev_alloc<__nv_bfloat16>(need, err))) return false;
@@ -3814,6 +3900,9 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         if (opts.promote_thresh > 0 && impl_->max_eb_total > 0) {
             for (int ri = 0; ri < GpuCtx::PROMO_RING; ++ri) {
                 NC_CUDA_CHECK(cudaMallocHost(&g.h_promo_ring[ri], impl_->max_eb_total));
+                NC_CUDA_CHECK(cudaMallocHost(&g.h_evict_ring[ri], impl_->max_eb_total));
+                g.evict_ring_busy[ri] = false;
+                g.evict_ring_owner[ri] = nullptr;
                 NC_CUDA_CHECK(cudaEventCreateWithFlags(&g.promo_ring_ev[ri], cudaEventDisableTiming));
                 NC_CUDA_CHECK(cudaEventRecord(g.promo_ring_ev[ri], g.copy_stream));
             }
@@ -4640,7 +4729,7 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
                 if (impl_->seg_graphs_on && spec.mixer == MixerKind::GDP && chunk <= 6 && !do_dump) {
                     const uint64_t key = (uint64_t)b | ((uint64_t)chunk << 16) |
                                          ((uint64_t)(impl_->record_gdp_hist ? 1 : 0) << 24) | ((uint64_t)(dec_q8 ? 1 : 0) << 25);
-                    if (spec.ffn == FfnKind::MOE) impl_->commit_moe_promotions(bw.moe);
+                    if (spec.ffn == FfnKind::MOE) impl_->commit_moe_promotions(g, bw.moe);
                     if (!impl_->run_segment(g, key, pre_dispatch, err)) return false;
                 } else {
                     pre_dispatch();
