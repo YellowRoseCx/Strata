@@ -285,7 +285,10 @@ void nc_mxfp4_experts_gpu_batched(
     __nv_bfloat16* inter_scratch,
     float* latent_accum,
     int n_tasks, int latent_dim, int inter_dim, float clamp_scale,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    uint8_t* d_lat_q8 = nullptr,
+    uint8_t* d_inter_q8 = nullptr,
+    int T_latent = 0);
 
 struct GpuExpertGroup {
     const uint8_t* w1_packed;
@@ -293,7 +296,7 @@ struct GpuExpertGroup {
     const uint8_t* w2_packed;
     const uint8_t* w2_scale;
     int32_t tok_offset;
-    int32_t count;        // 1..8 tokens in this group
+    int32_t count;        // 1..64 tokens in this group
 };
 
 void nc_mxfp4_w1_act_grouped(
@@ -311,7 +314,13 @@ void nc_mxfp4_experts_gpu_grouped(
     __nv_bfloat16* inter_scratch,
     float* latent_accum,
     int latent_dim, int inter_dim, float clamp_scale,
-    cudaStream_t stream, bool use_tc = false);
+    cudaStream_t stream, bool use_tc = false,
+    uint8_t* d_lat_q8 = nullptr,
+    uint8_t* d_inter_q8 = nullptr,
+    int T_latent = 0,
+    int n_tasks = 0,
+    bool quantize_latent = true,
+    bool single_tok_groups = false);
 
 void nc_kquant_experts_gpu_batched(
     NcQuantType w1_qt, NcQuantType w2_qt,

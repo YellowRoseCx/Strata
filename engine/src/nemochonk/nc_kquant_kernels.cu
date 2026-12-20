@@ -1007,7 +1007,10 @@ k_dequant_q8_0(const uint8_t* __restrict__ src, DstT* __restrict__ dst, int64_t 
 
 __global__ void k_kq_bf16_to_f16(const __nv_bfloat16* __restrict__ in, __half* __restrict__ out, int64_t n) {
     int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) out[i] = __float2half(kq_bf16_to_f32(in[i]));
+    if (i < n) {
+        const float v = fminf(fmaxf(kq_bf16_to_f32(in[i]), -65504.0f), 65504.0f);
+        out[i] = __float2half(v);
+    }
 }
 
 __global__ void k_kq_bf16_to_f32(const __nv_bfloat16* __restrict__ in, float* __restrict__ out, int64_t n) {

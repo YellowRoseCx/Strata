@@ -34,7 +34,19 @@ int nc_device_sm_version(int dev_id) {
 }
 
 bool nc_device_has_bf16_tc(int dev_id) {
+#if defined(STRATA_USE_HIP)
+    static const bool force_bf16 = []() {
+        const char* v = std::getenv("STRATA_NC_HIP_BF16_GEMM");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    if (force_bf16) return true;
+    // RDNA1/2 (gfx10xx, major == 10) lack native BF16 ALU/WMMA: rocBLAS BF16 runs ~7.5 TFLOPS
+    // emulated FP32 vs ~36.8 TFLOPS hardware FP16 with FP32 accumulation. CDNA (9xx) and RDNA3/4 (11xx+) have native BF16.
+    const int sm = nc_device_sm_version(dev_id);
+    return (sm < 100 || sm >= 110);
+#else
     return nc_device_sm_version(dev_id) >= 80;
+#endif
 }
 
 bool nc_use_fp32_prefill(int dev_id) {
@@ -798,7 +810,10 @@ void nc_split_2_bf16(const __nv_bfloat16* fused,
 // ---- Turing sm_75 (FP16-TC) and Pascal sm_61 (FP32-SIMT) conversion helpers ----
 __global__ void k_bf16_to_f16(const __nv_bfloat16* __restrict__ in, __half* __restrict__ out, int64_t n) {
     int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) out[i] = __float2half(nc_bf16_to_f32_dev(in[i]));
+    if (i < n) {
+        const float v = fminf(fmaxf(nc_bf16_to_f32_dev(in[i]), -65504.0f), 65504.0f);
+        out[i] = __float2half(v);
+    }
 }
 
 __global__ void k_f16_to_bf16(const __half* __restrict__ in, __nv_bfloat16* __restrict__ out, int64_t n) {
@@ -1025,8 +1040,10 @@ void nc_bf16_linear(cublasHandle_t handle,
     }
     cublasSetStream(handle, stream);
     const float alpha = 1.0f, beta = 0.0f;
-    const int sm = current_device_sm();
-    if (sm >= 80) {
+    int dev = 0;
+    cudaGetDevice(&dev);
+    const int sm = nc_device_sm_version(dev);
+    if (nc_device_has_bf16_tc(dev)) {
         cublasGemmEx(handle,
                      CUBLAS_OP_T, CUBLAS_OP_N,
                      N, M, K,
@@ -1094,8 +1111,10 @@ void nc_bf16_linear_f32(cublasHandle_t handle,
     }
     cublasSetStream(handle, stream);
     const float alpha = 1.0f, beta = 0.0f;
-    const int sm = current_device_sm();
-    if (sm >= 80) {
+    int dev = 0;
+    cudaGetDevice(&dev);
+    const int sm = nc_device_sm_version(dev);
+    if (nc_device_has_bf16_tc(dev)) {
         cublasGemmEx(handle,
                      CUBLAS_OP_T, CUBLAS_OP_N,
                      N, M, K,
@@ -1337,8 +1356,10 @@ void nc_linear(cublasHandle_t handle,
         return;
     }
     const int64_t total = (int64_t)W.N * W.K;
-    const int sm = current_device_sm();
-    const bool has_bf16_tc = (sm >= 80);
+    int dev = 0;
+    cudaGetDevice(&dev);
+    const int sm = nc_device_sm_version(dev);
+    const bool has_bf16_tc = nc_device_has_bf16_tc(dev);
     const bool fp32_pf = (sm < 70);
     const size_t need = has_bf16_tc
         ? (size_t)total
@@ -1435,8 +1456,10 @@ void nc_linear_f32(cublasHandle_t handle,
         return;
     }
     const int64_t total = (int64_t)W.N * W.K;
-    const int sm = current_device_sm();
-    const bool has_bf16_tc = (sm >= 80);
+    int dev = 0;
+    cudaGetDevice(&dev);
+    const int sm = nc_device_sm_version(dev);
+    const bool has_bf16_tc = nc_device_has_bf16_tc(dev);
     const bool fp32_pf = (sm < 70);
     const size_t need = has_bf16_tc
         ? (size_t)total
@@ -3930,6 +3953,8 @@ __global__ void __launch_bounds__(128, 4) k_mxfp4_w2_accum_batched(
     }
 }
 
+#include "nc_rdna2_mxfp4.cuh"
+
 void nc_mxfp4_experts_gpu_batched(
     const __nv_bfloat16* latent_in,
     const uint8_t* const* d_w1_ptrs, const uint8_t* const* d_s1_ptrs,
@@ -3937,8 +3962,32 @@ void nc_mxfp4_experts_gpu_batched(
     const int32_t* d_tok_idx, const float* d_weights,
     __nv_bfloat16* inter_scratch, float* latent_accum,
     int n_tasks, int latent_dim, int inter_dim, float clamp_scale,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    uint8_t* d_lat_q8, uint8_t* d_inter_q8, int T_latent) {
     if (n_tasks <= 0) return;
+#if defined(STRATA_USE_HIP)
+    static const bool rdna2_s4_en = []() {
+        const char* v = std::getenv("STRATA_NC_RDNA2_SDOT4");
+        return !(v && std::atoi(v) == 0);
+    }();
+    if (rdna2_s4_en && d_lat_q8 != nullptr && d_inter_q8 != nullptr && T_latent > 0 &&
+        (latent_dim & 31) == 0 && (inter_dim & 31) == 0 && rdna2_mxfp4::device_supports_rdna2_sdot4()) {
+        int4* x_q8 = nullptr; float* x_d = nullptr;
+        rdna2_mxfp4::quant_bf16_to_q8_eo(latent_in, d_lat_q8, T_latent, latent_dim, x_q8, x_d, stream);
+        dim3 g1((inter_dim + 3) / 4, n_tasks);
+        rdna2_mxfp4::k_mxfp4_w1_s4_batched<<<g1, 128, 0, stream>>>(
+            x_q8, x_d, d_w1_ptrs, d_s1_ptrs, d_tok_idx, inter_scratch,
+            inter_dim, latent_dim >> 5, clamp_scale, 1.0f / clamp_scale);
+
+        int4* ix_q8 = nullptr; float* ix_d = nullptr;
+        rdna2_mxfp4::quant_bf16_to_q8_eo(inter_scratch, d_inter_q8, n_tasks, inter_dim, ix_q8, ix_d, stream);
+        dim3 g2((latent_dim + 3) / 4, n_tasks);
+        rdna2_mxfp4::k_mxfp4_w2_s4_batched<<<g2, 128, 0, stream>>>(
+            ix_q8, ix_d, d_w2_ptrs, d_s2_ptrs, d_tok_idx, d_weights, latent_accum,
+            latent_dim, inter_dim >> 5);
+        return;
+    }
+#endif
     dim3 g1((inter_dim + 15) / 16, n_tasks);
     k_mxfp4_w1_act_batched<<<g1, 128, 0, stream>>>(
         latent_in, d_w1_ptrs, d_s1_ptrs, d_tok_idx, inter_scratch,
@@ -4624,9 +4673,52 @@ void nc_mxfp4_experts_gpu_grouped(
     const int32_t* d_group_tok_ids, const float* d_group_weights,
     __nv_bfloat16* inter_scratch, float* latent_accum,
     int latent_dim, int inter_dim, float clamp_scale, cudaStream_t stream,
-    bool use_tc) {
+    bool use_tc,
+    uint8_t* d_lat_q8, uint8_t* d_inter_q8,
+    int T_latent, int n_tasks, bool quantize_latent, bool single_tok_groups) {
     if (n_groups <= 0) return;
 #if defined(STRATA_USE_HIP)
+    static const bool rdna2_s4_en = []() {
+        const char* v = std::getenv("STRATA_NC_RDNA2_SDOT4");
+        return !(v && std::atoi(v) == 0);
+    }();
+    if (rdna2_s4_en && d_lat_q8 != nullptr && d_inter_q8 != nullptr && T_latent > 0 && n_tasks > 0 &&
+        (latent_dim & 31) == 0 && (inter_dim & 31) == 0 && rdna2_mxfp4::device_supports_rdna2_sdot4()) {
+        const int64_t lat_blocks = (int64_t)T_latent * (int64_t)(latent_dim >> 5);
+        int4*  x_q8 = reinterpret_cast<int4*>(d_lat_q8);
+        float* x_d  = reinterpret_cast<float*>(d_lat_q8 + lat_blocks * 32);
+        if (quantize_latent) {
+            rdna2_mxfp4::quant_bf16_to_q8_eo(latent_in, d_lat_q8, T_latent, latent_dim, x_q8, x_d, stream);
+        }
+        if (single_tok_groups) {
+            dim3 g1((inter_dim + 3) / 4, n_groups);
+            rdna2_mxfp4::k_mxfp4_w1_s4_grp1<<<g1, 128, 0, stream>>>(
+                x_q8, x_d, d_groups, d_group_tok_ids, inter_scratch,
+                inter_dim, latent_dim >> 5, clamp_scale, 1.0f / clamp_scale);
+
+            int4* ix_q8 = nullptr; float* ix_d = nullptr;
+            rdna2_mxfp4::quant_bf16_to_q8_eo(inter_scratch, d_inter_q8, n_tasks, inter_dim, ix_q8, ix_d, stream);
+
+            dim3 g2((latent_dim + 3) / 4, n_groups);
+            rdna2_mxfp4::k_mxfp4_w2_s4_grp1<<<g2, 128, 0, stream>>>(
+                ix_q8, ix_d, d_groups, d_group_tok_ids, d_group_weights, latent_accum,
+                latent_dim, inter_dim >> 5);
+        } else {
+            dim3 g1((inter_dim + 63) / 64, n_groups);
+            rdna2_mxfp4::k_mxfp4_w1_s4_grouped_64x32<<<g1, 256, 0, stream>>>(
+                x_q8, x_d, d_groups, d_group_tok_ids, inter_scratch,
+                inter_dim, latent_dim >> 5, clamp_scale, 1.0f / clamp_scale);
+
+            int4* ix_q8 = nullptr; float* ix_d = nullptr;
+            rdna2_mxfp4::quant_bf16_to_q8_eo(inter_scratch, d_inter_q8, n_tasks, inter_dim, ix_q8, ix_d, stream);
+
+            dim3 g2((latent_dim + 63) / 64, n_groups);
+            rdna2_mxfp4::k_mxfp4_w2_s4_grouped_64x32<<<g2, 256, 0, stream>>>(
+                ix_q8, ix_d, d_groups, d_group_tok_ids, d_group_weights, latent_accum,
+                latent_dim, inter_dim >> 5);
+        }
+        return;
+    }
     use_tc = false;  // the WMMA grouped kernels are compiled out (empty) on HIP
 #endif
     if (use_tc && (latent_dim & 31) == 0 && (inter_dim & 31) == 0) {
