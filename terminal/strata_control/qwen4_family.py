@@ -509,7 +509,7 @@ LOOP_HELP = LOOP_WORDS
 #: the strata builds on HIP and Metal are not done and stay False.
 # ("strata", "hip"): runtime evidence is the R9700 (RDNA4) only; RDNA2 / RDNA3 / gfx1151 are compile-checked (Q4-HIP, rx6000 / rx7900 / halo / rx9070 builds of strata-q4-lite with q4_loop.cu), see INT-0226.md.
 LOOP_READY = {("strata", "cuda"): True, ("strata", "hip"): True, ("strata", "metal"): True,
-              ("gguf", "cuda"): True, ("gguf", "hip"): False, ("gguf", "metal"): True}
+              ("gguf", "cuda"): True, ("gguf", "hip"): True, ("gguf", "metal"): True}
 #: Loop for a .strata tier on the MAIN route, by backend, where it differs from the GGUF build's row (a main-route tier runs the same `strata` with --loop-adapter, so it reads ("gguf", backend) otherwise).
 #: AMD (hip), 0.2.34 (LITE-OUT; owner: retiring strata-q4-lite must not drop a feature; the 0.2.33 move had dropped Loop for the gated AMD classes): gated on Strix Halo (gfx1151, Windows, Radeon 8060S),
 #: 0.1.83 main `strata` with the Control's Loop argv (--loop-adapter --loop-passes 2 --loop-coda universal|compact, no --mtp) against strata-q4-lite 0.1.83 with its Loop, 3 rotated rounds (strix-20261216-2147-*):
