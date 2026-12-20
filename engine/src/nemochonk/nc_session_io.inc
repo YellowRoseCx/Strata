@@ -227,7 +227,7 @@ NcEngine::SessionResult NcEngine::save_session(const std::string& path) {
     if ((int)impl_->prefix_kv.kv_tokens.size() < cur_pos_) return fail("invalid", "kv_tracker_mismatch");
     for (int i = 0; i < cur_pos_; ++i) {
         const int tok = active_tokens_[(size_t)i];
-        if (tok < 0) return fail("invalid", "image_session_not_supported");
+        if (tok == -1) return fail("invalid", "untracked_kv_slot");
         if (impl_->prefix_kv.kv_tokens[(size_t)i] != tok) return fail("invalid", "kv_tracker_mismatch");
     }
 
@@ -536,7 +536,7 @@ NcEngine::SessionResult NcEngine::restore_session(const std::string& path) {
     }
     std::vector<int> live_tokens(hdr.ntok);
     for (uint32_t i = 0; i < hdr.ntok; ++i) {
-        if (tok32[i] < 0 || tok32[i] >= cfg_.vocab_size) {
+        if (tok32[i] == -1 || tok32[i] >= cfg_.vocab_size) {
             close_only();
             return fail("invalid", "bad_token_id");
         }

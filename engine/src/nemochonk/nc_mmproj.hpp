@@ -386,6 +386,55 @@ public:
         ln2_.clear();
     }
 
+    // Fast header-only inspection (~0.05ms): hashes raw image file bytes and computes the exact
+    // projected vision token count without decoding pixels or running the ViT encoder.
+    bool inspect_image_file(const std::string& path, int& out_tokens, uint64_t& out_hash,
+                            std::string& err) const {
+        if (!loaded_) { err = "mmproj encoder not loaded"; return false; }
+        std::FILE* fp = std::fopen(path.c_str(), "rb");
+        if (!fp) { err = "failed to open image file: " + path; return false; }
+        std::vector<uint8_t> raw;
+        uint8_t buf[65536];
+        uint64_t h = 14695981039346656037ULL;
+        size_t n = 0;
+        while ((n = std::fread(buf, 1, sizeof(buf), fp)) > 0) {
+            for (size_t i = 0; i < n; ++i) {
+                h ^= buf[i];
+                h *= 1099511628211ULL;
+            }
+            raw.insert(raw.end(), buf, buf + n);
+        }
+        std::fclose(fp);
+        if (raw.empty()) { err = "empty image file: " + path; return false; }
+        int w = 0, h_px = 0, ch = 0;
+        if (!stbi_info_from_memory(raw.data(), (int)raw.size(), &w, &h_px, &ch) || w <= 0 || h_px <= 0) {
+            err = "failed to inspect image file: " + path;
+            return false;
+        }
+        const int unit = cfg_.patch_size * cfg_.spatial_merge_size;
+        const double ratio = std::max(1.0, (double)std::max(w, h_px) / (double)cfg_.image_size);
+        auto align_up = [&](int v_in) {
+            int v = std::max(1, (int)std::nearbyint((double)v_in / ratio));
+            return (v + unit - 1) / unit * unit;
+        };
+        const int dst_w = align_up(w), dst_h = align_up(h_px);
+        const int nw = dst_w / cfg_.patch_size;
+        const int nh = dst_h / cfg_.patch_size;
+        const int mw = nw / cfg_.spatial_merge_size;
+        const int mh = nh / cfg_.spatial_merge_size;
+        const int M = mh * mw;
+        const bool has_brk = !img_break_.empty() && (int)img_break_.size() == cfg_.projection_dim;
+        out_tokens = has_brk ? (M + std::max(0, mh - 1)) : M;
+        const uint64_t gvals[4] = {(uint64_t)w, (uint64_t)h_px, (uint64_t)cfg_.image_size, (uint64_t)out_tokens};
+        const uint8_t* gp = reinterpret_cast<const uint8_t*>(gvals);
+        for (size_t i = 0; i < sizeof(gvals); ++i) {
+            h ^= gp[i];
+            h *= 1099511628211ULL;
+        }
+        out_hash = h;
+        return true;
+    }
+
     bool encode_image_file(const std::string& path, std::vector<uint16_t>& out_bf16,
                            int& out_tokens, std::string& err) const {
         int w = 0, h = 0, ch = 0;

@@ -97,6 +97,17 @@ struct NcPlacementSummary {
 };
 
 
+// Deterministic negative virtual token ID (strictly <= -2) for vision token `j` of an image with
+// content hash `img_hash`. Reserves -1 strictly as the "untracked/invalid" KV sentinel and >= 0 for text IDs.
+inline int nc_image_virtual_tok(uint64_t img_hash, int j) {
+    uint64_t x = img_hash ^ ((uint64_t)(uint32_t)j * 0x9e3779b97f4a7c15ULL);
+    x ^= x >> 30; x *= 0xbf58476d1ce4e5b9ULL;
+    x ^= x >> 27; x *= 0x94d049bb133111ebULL;
+    x ^= x >> 31;
+    const uint32_t mag = (uint32_t)(x & 0x7FFFFFFEu) + 2u; // [2 .. 2^31 - 1]
+    return -static_cast<int>(mag);                          // [-(2^31 - 1) .. -2]
+}
+
 // Tracks exact token IDs physically resident in trunk DSA KV caches and MTP KV cache so
 // prefix checkpoints are provably invalidated whenever physical KV slots are overwritten.
 struct NcPrefixKvTracker {
@@ -123,7 +134,7 @@ struct NcPrefixKvTracker {
         const size_t overlap_end = std::min(w1, kv_tokens.size());
         for (size_t i = w0; i < overlap_end; ++i) {
             const int new_tok = token_ids ? token_ids[i - w0] : -1;
-            if (new_tok < 0 || kv_tokens[i] != new_tok) {
+            if (new_tok == -1 || kv_tokens[i] != new_tok) {
                 diverged = true;
                 break;
             }
@@ -136,7 +147,7 @@ struct NcPrefixKvTracker {
                 const size_t chk_end = std::min(w1, (size_t)c.pos);
                 for (size_t i = w0; i < chk_end; ++i) {
                     const int new_tok = token_ids ? token_ids[i - w0] : -1;
-                    if (new_tok < 0 || i >= c.tokens.size() || c.tokens[i] != new_tok) return true;
+                    if (new_tok == -1 || i >= c.tokens.size() || c.tokens[i] != new_tok) return true;
                 }
                 return false;
             }),
@@ -203,7 +214,7 @@ struct NcPrefixKvTracker {
         if (cp.pos <= 0 || (int)cp.tokens.size() != cp.pos) return false;
         if ((int)kv_tokens.size() < cp.pos) return false;
         for (int i = 0; i < cp.pos; ++i) {
-            if (cp.tokens[(size_t)i] < 0 || kv_tokens[(size_t)i] != cp.tokens[(size_t)i]) return false;
+            if (cp.tokens[(size_t)i] == -1 || kv_tokens[(size_t)i] != cp.tokens[(size_t)i]) return false;
         }
         if (mtp_loaded) {
             if (cp.mtp_pos < 0 || (int)cp.mtp_tokens.size() != cp.mtp_pos) return false;
@@ -319,13 +330,17 @@ public:
 
     // Process a batch of pre-projected BF16 embeddings (T * config().dim uint16_t elements, e.g. from
     // an external vision projector) without touching the token embedding table.
+    // Optional `virtual_ids` (length T, each <= -2 via nc_image_virtual_tok) enables prefix reuse and SAVE/RESTORE across images.
     bool forward_embeddings_bf16(const uint16_t* emb_bf16, int T,
                                  bool need_full_logits,
                                  std::vector<float>* out_last_logits,
                                  int* out_greedy_id,
-                                 std::string& err);
+                                 std::string& err,
+                                 const int* virtual_ids = nullptr);
 
     bool has_mmproj() const;
+    bool inspect_image_file(const std::string& path, int& out_tokens, uint64_t& out_hash,
+                            std::string& err) const;
     bool encode_image_file(const std::string& path, std::vector<uint16_t>& out_bf16,
                            int& out_tokens, std::string& err) const;
     bool encode_image_url(const std::string& url, std::vector<uint16_t>& out_bf16,
@@ -358,7 +373,8 @@ private:
                             bool need_full_logits,
                             std::vector<float>* out_last_logits,
                             int* out_greedy_id,
-                            std::string& err);
+                            std::string& err,
+                            const int* virtual_ids = nullptr);
 
     struct Impl;
     std::unique_ptr<Impl> impl_;

@@ -426,28 +426,28 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                     }
                 }
 
-                struct EncodedImg {
-                    std::vector<uint16_t> bf16;
+                struct ImgMeta {
                     int tokens = 0;
+                    uint64_t hash = 0;
                 };
-                std::vector<EncodedImg> enc_imgs(image_paths.size());
+                std::vector<ImgMeta> img_meta(image_paths.size());
                 size_t img_total_tokens = 0;
-                bool img_encode_err = false;
+                bool img_inspect_err = false;
                 auto t0 = std::chrono::steady_clock::now();
                 for (size_t k = 0; k < image_paths.size(); ++k) {
                     if (is_stopped()) {
                         stopped_prefill = true;
                         break;
                     }
-                    if (!eng.encode_image_file(image_paths[k], enc_imgs[k].bf16, enc_imgs[k].tokens, err)) {
+                    if (!eng.inspect_image_file(image_paths[k], img_meta[k].tokens, img_meta[k].hash, err)) {
                         std::printf("ERR %s\n", err.c_str());
                         std::fflush(stdout);
-                        img_encode_err = true;
+                        img_inspect_err = true;
                         break;
                     }
-                    img_total_tokens += (size_t)enc_imgs[k].tokens + 1; // vision tokens + [IMG_END]
+                    img_total_tokens += (size_t)img_meta[k].tokens + 1; // vision tokens + [IMG_END]
                 }
-                if (img_encode_err) continue;
+                if (img_inspect_err) continue;
                 if (stopped_prefill) {
                     pp_ms = std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - t0).count();
@@ -465,87 +465,119 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                     continue;
                 }
 
-                const int first_img_pos = replace_placeholders ? img_pos[0] : fallback_pos;
-                if (first_img_pos > 0) {
-                    const int reuse_lim = std::min<int>(first_img_pos + 1, (int)ids.size());
-                    reused = eng.reuse_prefix(ids.data(), reuse_lim, err);
-                    if (reused < 0) {
-                        std::printf("ERR %s\n", err.c_str());
-                        std::fflush(stdout);
-                        continue;
+                // Build expanded virtual token sequence (real text IDs >= 0, deterministic vision IDs <= -2)
+                // so reuse_prefix() and SAVE/RESTORE match right past already-cached images without re-running mmproj!
+                static const int kImgEndTok = TekkenTokenizer::ID_IMG_END;
+                struct PrefillSeg {
+                    bool is_image = false;
+                    int img_idx = -1;
+                    int start = 0;
+                    int len = 0;
+                };
+                std::vector<int> expanded_ids;
+                expanded_ids.reserve(effective_prompt_tokens);
+                std::vector<PrefillSeg> segs;
+                auto push_text = [&](const int* ptr, int n) {
+                    if (n <= 0) return;
+                    const int st = (int)expanded_ids.size();
+                    expanded_ids.insert(expanded_ids.end(), ptr, ptr + n);
+                    if (!segs.empty() && !segs.back().is_image) {
+                        segs.back().len += n;
+                    } else {
+                        segs.push_back({false, -1, st, n});
                     }
-                    if (reused > first_img_pos) {
-                        eng.reset_state();
-                        reused = 0;
+                };
+                auto push_img = [&](int k) {
+                    const int n = img_meta[(size_t)k].tokens;
+                    if (n > 0) {
+                        const int st = (int)expanded_ids.size();
+                        for (int j = 0; j < n; ++j) {
+                            expanded_ids.push_back(nc_image_virtual_tok(img_meta[(size_t)k].hash, j));
+                        }
+                        segs.push_back({true, k, st, n});
                     }
+                    push_text(&kImgEndTok, 1);
+                };
+
+                if (replace_placeholders) {
+                    int cur = 0;
+                    for (size_t k = 0; k < image_paths.size(); ++k) {
+                        if (img_pos[k] > cur) push_text(ids.data() + cur, img_pos[k] - cur);
+                        push_img((int)k);
+                        cur = img_pos[k] + 1;
+                    }
+                    if (cur < (int)ids.size()) push_text(ids.data() + cur, (int)ids.size() - cur);
                 } else {
-                    eng.reset_state();
-                    reused = 0;
+                    if (fallback_pos > 0) push_text(ids.data(), fallback_pos);
+                    for (size_t k = 0; k < image_paths.size(); ++k) push_img((int)k);
+                    if (fallback_pos < (int)ids.size()) {
+                        push_text(ids.data() + fallback_pos, (int)ids.size() - fallback_pos);
+                    }
+                }
+
+                reused = eng.reuse_prefix(expanded_ids.data(), (int)expanded_ids.size(), err);
+                if (reused < 0) {
+                    std::printf("ERR %s\n", err.c_str());
+                    std::fflush(stdout);
+                    continue;
                 }
                 if (reused > 0) {
                     std::printf("RESUME %d\n", reused);
                     std::fflush(stdout);
                 }
 
-                static const int kImgEndTok = TekkenTokenizer::ID_IMG_END;
-                struct PrefillOp {
-                    bool is_image = false;
-                    const int* ids_ptr = nullptr;
-                    const uint16_t* emb_ptr = nullptr;
-                    int len = 0;
-                };
-                std::vector<PrefillOp> ops;
-                int cur = reused;
-                if (replace_placeholders) {
-                    for (size_t k = 0; k < image_paths.size(); ++k) {
-                        if (img_pos[k] > cur) {
-                            ops.push_back({false, ids.data() + cur, nullptr, img_pos[k] - cur});
-                        }
-                        if (enc_imgs[k].tokens > 0) {
-                            ops.push_back({true, nullptr, enc_imgs[k].bf16.data(), enc_imgs[k].tokens});
-                        }
-                        ops.push_back({false, &kImgEndTok, nullptr, 1});
-                        cur = img_pos[k] + 1;
-                    }
-                    if (cur < (int)ids.size()) {
-                        ops.push_back({false, ids.data() + cur, nullptr, (int)ids.size() - cur});
-                    }
-                } else {
-                    if (fallback_pos > cur) {
-                        ops.push_back({false, ids.data() + cur, nullptr, fallback_pos - cur});
-                    }
-                    for (size_t k = 0; k < image_paths.size(); ++k) {
-                        if (enc_imgs[k].tokens > 0) {
-                            ops.push_back({true, nullptr, enc_imgs[k].bf16.data(), enc_imgs[k].tokens});
-                        }
-                        ops.push_back({false, &kImgEndTok, nullptr, 1});
-                    }
-                    cur = fallback_pos;
-                    if (cur < (int)ids.size()) {
-                        ops.push_back({false, ids.data() + cur, nullptr, (int)ids.size() - cur});
-                    }
-                }
+                const int split_pos = nc_prefix_split_pos(
+                    expanded_ids.data(), (int)expanded_ids.size(), reused,
+                    TekkenTokenizer::ID_EOS, TekkenTokenizer::ID_INST_END);
 
                 eng.reset_stats();
                 int forwarded = 0;
-                for (size_t oi = 0; oi < ops.size(); ++oi) {
-                    const auto& op = ops[oi];
+                for (size_t si = 0; si < segs.size(); ++si) {
+                    const auto& seg = segs[si];
+                    if (seg.start + seg.len <= reused) continue; // completely covered by reused KV (skip mmproj too!)
+                    const int seg_skip = std::max(0, reused - seg.start);
+                    const int rem_len = seg.len - seg_skip;
+
+                    std::vector<uint16_t> enc_bf16;
+                    if (seg.is_image) {
+                        int enc_tok = 0;
+                        if (!eng.encode_image_file(image_paths[(size_t)seg.img_idx], enc_bf16, enc_tok, err)) {
+                            std::printf("ERR %s\n", err.c_str());
+                            std::fflush(stdout);
+                            prefill_err = true;
+                            break;
+                        }
+                        if (enc_tok != seg.len) {
+                            std::printf("ERR image_token_count_mismatch\n");
+                            std::fflush(stdout);
+                            prefill_err = true;
+                            break;
+                        }
+                    }
+
                     int op_off = 0;
-                    while (op_off < op.len) {
+                    while (op_off < rem_len) {
                         if (is_stopped()) {
                             stopped_prefill = true;
                             break;
                         }
-                        const int chunk = std::min(op.len - op_off, step_chunk);
-                        const bool is_last = (oi + 1 == ops.size()) && (op_off + chunk == op.len);
+                        const int cur_abs = seg.start + seg_skip + op_off;
+                        int chunk = std::min(rem_len - op_off, step_chunk);
+                        if (split_pos > cur_abs && cur_abs + chunk > split_pos) {
+                            chunk = split_pos - cur_abs;
+                        }
+                        const bool is_last = (si + 1 == segs.size()) && (op_off + chunk == rem_len);
                         const bool want_logits = is_last && (max_new > 0) && (temp > 0.0f);
                         int* greedy_ptr = (is_last && max_new > 0) ? &next_id : nullptr;
-                        bool fwd_ok = op.is_image
-                            ? eng.forward_embeddings_bf16(op.emb_ptr + (size_t)op_off * (size_t)cfg.dim,
-                                                          chunk, want_logits,
-                                                          want_logits ? &logits : nullptr, greedy_ptr, err)
-                            : eng.forward_tokens(op.ids_ptr + op_off, chunk, want_logits,
-                                                 want_logits ? &logits : nullptr, greedy_ptr, err);
+                        bool fwd_ok = seg.is_image
+                            ? eng.forward_embeddings_bf16(
+                                  enc_bf16.data() + (size_t)(seg_skip + op_off) * (size_t)cfg.dim,
+                                  chunk, want_logits,
+                                  want_logits ? &logits : nullptr, greedy_ptr, err,
+                                  expanded_ids.data() + cur_abs)
+                            : eng.forward_tokens(
+                                  expanded_ids.data() + cur_abs, chunk, want_logits,
+                                  want_logits ? &logits : nullptr, greedy_ptr, err);
                         if (!fwd_ok) {
                             std::printf("ERR %s\n", err.c_str());
                             std::fflush(stdout);
@@ -554,6 +586,9 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                         }
                         op_off += chunk;
                         forwarded += chunk;
+                        if (split_pos > 0 && eng.cur_pos() == split_pos && eng.cur_pos() >= 16) {
+                            eng.save_prefix_checkpoint();
+                        }
                         const double cur_pp_ms = std::chrono::duration<double, std::milli>(
                             std::chrono::steady_clock::now() - t0).count();
                         const double pp_tps = (cur_pp_ms > 1e-6) ? ((double)forwarded * 1000.0 / cur_pp_ms) : 0.0;
