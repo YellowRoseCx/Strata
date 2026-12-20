@@ -291,6 +291,18 @@ public:
     // Returns the number of reused prefix tokens P in [0, max(0, prompt_len - 1)].
     int reuse_prefix(const int* token_ids, int prompt_len, std::string& err);
 
+    // Disk session SAVE / RESTORE (Strata server.py SAVE <path> / RESTORE <path> protocol).
+    struct SessionResult {
+        bool ok = false;
+        int tokens = 0;
+        uint64_t bytes = 0;
+        double ms = 0.0;
+        std::string err_kind;  // "invalid" | "storage" | "memory" | "io"
+        std::string err_msg;
+    };
+    SessionResult save_session(const std::string& path);
+    SessionResult restore_session(const std::string& path);
+
     // Process a batch of tokens (prefill chunk or single decode token).
     // Returns host pointer to FP32 logits for the LAST token in the batch (size vocab_size) if need_logits=true,
     // or runs fast GPU argmax and returns greedy token ID in out_greedy_id.

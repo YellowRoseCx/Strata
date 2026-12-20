@@ -76,6 +76,8 @@ static size_t ncx_lcp(const std::vector<int>& a, const std::vector<int>& b, size
     return i;
 }
 
+#include "ncx_session_io.inc"
+
 // host sampler over the top candidates of one logits row (temperature, top_k, top_p, min_p)
 static int ncx_sample(const std::vector<float>& lg, float temp, float top_p, float min_p, int top_k, std::mt19937_64& rng) {
     const int NC = 512;
@@ -146,6 +148,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
     std::vector<NcxCkpt> cks;
     std::vector<int> live;  // tokens whose KV occupies positions [0, live.size())
     uint64_t clock = 0;
+    NcxSessionStage session_stage;
     e.reset();
     std::vector<float> row(VOCAB);
     auto prune = [&]() {
@@ -180,6 +183,14 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             q.cmds.pop_front();
         }
         if (line == "QUIT" || line == "EXIT") break;
+        if (line == "SAVE" || line.rfind("SAVE ", 0) == 0) {
+            ncx_handle_save(e, line.size() > 5 ? line.substr(5) : std::string(), live, cks, cur_img, session_stage);
+            continue;
+        }
+        if (line == "RESTORE" || line.rfind("RESTORE ", 0) == 0) {
+            ncx_handle_restore(e, line.size() > 8 ? line.substr(8) : std::string(), live, cks, cur_img, clock, max_ckpts, session_stage);
+            continue;
+        }
         if (line.rfind("GEN ", 0) != 0) continue;
         const uint64_t gen_no = ++gen_seq;
         auto stop_req = [&]() { return q.stop_for.load() >= gen_no; };

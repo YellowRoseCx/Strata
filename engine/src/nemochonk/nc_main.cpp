@@ -291,6 +291,26 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
         if (line.empty()) continue;
         if (line == "QUIT" || line == "EXIT") break;
 
+        if (line == "SAVE" || line.rfind("SAVE ", 0) == 0 ||
+            line == "RESTORE" || line.rfind("RESTORE ", 0) == 0) {
+            const bool is_save = (line[0] == 'S');
+            const size_t pfx = is_save ? 5 : 8;
+            const std::string spath = (line.size() > pfx) ? line.substr(pfx) : std::string();
+            const auto sr = is_save ? eng.save_session(spath) : eng.restore_session(spath);
+            if (sr.ok) {
+                std::printf("%s %d %llu %.2f\n", is_save ? "SAVED" : "RESTORED",
+                            sr.tokens, (unsigned long long)sr.bytes, sr.ms);
+            } else {
+                std::string reason = sr.err_msg;
+                for (char& c : reason) if (c == '\r' || c == '\n' || c == '\0') c = ' ';
+                if (reason.empty()) reason = "error";
+                const std::string kind = sr.err_kind.empty() ? "io" : sr.err_kind;
+                std::printf("SERR %s 0 %s\n", kind.c_str(), reason.c_str());
+            }
+            std::fflush(stdout);
+            continue;
+        }
+
         if (line.rfind("GEN ", 0) == 0) {
             const uint64_t my_seq = cmd.seq;
             sq.stop_requested.store(sq.stop_seq.load(std::memory_order_acquire) >= my_seq,

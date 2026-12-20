@@ -5024,4 +5024,6 @@ bool NcEngine::encode_image_url(const std::string& url, std::vector<uint16_t>& o
     return impl_->mmproj.encode_image_url(url, out_bf16, out_tokens, err);
 }
 
+#include "nc_session_io.inc"
+
 }  // namespace strata::nemochonk

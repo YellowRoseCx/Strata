@@ -1,0 +1,746 @@
+// nc_session_io.inc - Disk session SAVE / RESTORE for NcEngine (strata-nemochonk-pr: GGUF + Safetensors, multi-GPU, bf16/q8_0/q4_0 KV).
+// Included inside `namespace strata::nemochonk` at the bottom of nc_engine.cu.
+//
+// Binary layout ("NCES0001", version 1):
+//   [0..511]     NcEngineSessionHeader (512 bytes)
+//   [tokens]     int32_t active_tokens[ntok]
+//   [mtp_tokens] int32_t mtp_kv_tokens[mtp_pos]   (only if (flags & 1) && mtp_pos > 0)
+//   [dsa kv]     for dsa_idx in 0..n_dsa-1: k_cache[ntok*kv_row_bytes], v_cache[ntok*kv_row_bytes], idx_k_cache[ntok*idx_row_bytes]
+//   [mtp kv]     if (flags & 1) && mtp_pos > 0: mtp.k_cache[mtp_pos*kv_row_bytes], mtp.v_cache[mtp_pos*kv_row_bytes], mtp.idx_k_cache[mtp_pos*idx_row_bytes]
+//   [ckpts]      n_ckpts entries sorted ascending by pos (last entry always has pos == ntok):
+//                  uint32_t ck_pos, uint32_t ck_mtp_pos
+//                  for gdp_idx in 0..n_gdp-1: q_conv, k_conv, v_conv, ssm
+//                  uint16_t saved_last_h[dim]
+
+namespace {
+
+struct NcEngineSessionHeader {
+    char     magic[8];            // "NCES0001"
+    uint32_t version;             // 1
+    uint32_t flags;               // bit 0: MTP KV + mtp_kv_tokens saved
+    uint64_t model_hash;          // FNV-1a of model_dir + config dims + kv_type
+    uint32_t ntok;                // cur_pos_
+    uint32_t mtp_pos;             // impl_->mtp.pos when (flags & 1), else 0
+    uint32_t n_dsa;               // cfg_.num_dsa_layers
+    uint32_t n_gdp;               // cfg_.num_gdp_layers
+    uint32_t n_ckpts;             // >= 1
+    uint32_t kv_type;             // static_cast<uint32_t>(opts_.kv_type)
+    uint32_t kv_row_bytes;        // nc_kv_row_bytes(cfg_.head_dim, opts_.kv_type)
+    uint32_t idx_row_bytes;       // cfg_.dsa_head_dim * 2
+    uint32_t dim;                 // cfg_.dim
+    uint32_t reserved0;
+    uint64_t ckpt_gdp_bytes;      // n_gdp * (q_bytes + k_bytes + v_bytes + s_bytes)
+    uint64_t total_payload_bytes; // exact bytes after this 512-byte header
+    uint8_t  reserved[512 - 80];
+};
+static_assert(sizeof(NcEngineSessionHeader) == 512, "NcEngineSessionHeader must be 512 bytes");
+
+struct NcScopedStage {
+    static constexpr size_t kBytes = 4u << 20;  // 4 MiB bounce buffer, freed immediately on return
+    uint8_t* ptr = nullptr;
+    bool pinned = false;
+    std::vector<uint8_t> fallback;
+
+    uint8_t* get() {
+        if (ptr) return ptr;
+        void* p = nullptr;
+        if (cudaMallocHost(&p, kBytes) == cudaSuccess && p) {
+            ptr = static_cast<uint8_t*>(p);
+            pinned = true;
+            return ptr;
+        }
+        (void)cudaGetLastError();
+        fallback.resize(kBytes);
+        ptr = fallback.data();
+        pinned = false;
+        return ptr;
+    }
+
+    ~NcScopedStage() {
+        if (pinned && ptr) {
+            (void)cudaFreeHost(ptr);
+            ptr = nullptr;
+            pinned = false;
+        }
+    }
+};
+
+static inline int nc_fseek64(std::FILE* fp, int64_t off, int origin) {
+#if defined(_WIN32)
+    return _fseeki64(fp, off, origin);
+#else
+    return fseeko(fp, static_cast<off_t>(off), origin);
+#endif
+}
+
+static inline int64_t nc_ftell64(std::FILE* fp) {
+#if defined(_WIN32)
+    return static_cast<int64_t>(_ftelli64(fp));
+#else
+    return static_cast<int64_t>(ftello(fp));
+#endif
+}
+
+static inline uint64_t nc_fnv1a(uint64_t h, const void* data, size_t n) {
+    const uint8_t* p = static_cast<const uint8_t*>(data);
+    for (size_t i = 0; i < n; ++i) {
+        h ^= p[i];
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+static uint64_t nc_session_model_hash(const NcConfig& cfg, const NcEngineOpts& opts, bool is_gguf) {
+    uint64_t h = 14695981039346656037ull;
+    if (!opts.model_dir.empty()) {
+        h = nc_fnv1a(h, opts.model_dir.data(), opts.model_dir.size());
+    }
+    if (!cfg.hybrid_layer_pattern.empty()) {
+        h = nc_fnv1a(h, cfg.hybrid_layer_pattern.data(), cfg.hybrid_layer_pattern.size());
+    }
+    const uint64_t vals[] = {
+        (uint64_t)cfg.dim,
+        (uint64_t)cfg.n_sublayers,
+        (uint64_t)cfg.hidden_dim,
+        (uint64_t)cfg.vocab_size,
+        (uint64_t)cfg.head_dim,
+        (uint64_t)cfg.dsa_head_dim,
+        (uint64_t)cfg.num_gdp_layers,
+        (uint64_t)cfg.num_dsa_layers,
+        (uint64_t)cfg.num_moe_layers,
+        (uint64_t)cfg.num_experts,
+        (uint64_t)cfg.gdp_q_dim(),
+        (uint64_t)cfg.gdp_k_dim(),
+        (uint64_t)cfg.gdp_v_dim(),
+        (uint64_t)cfg.gdp_n_v_heads,
+        (uint64_t)cfg.gdp_v_head_dim,
+        (uint64_t)cfg.gdp_qk_head_dim,
+        (uint64_t)opts.kv_type,
+        (uint64_t)(is_gguf ? 1 : 0),
+    };
+    return nc_fnv1a(h, vals, sizeof(vals));
+}
+
+static inline const char* nc_write_err_kind(const std::filesystem::path& p, uint64_t need_bytes) {
+    std::error_code ec;
+    const std::filesystem::path dir = p.has_parent_path() ? p.parent_path() : std::filesystem::path(".");
+    const auto sp = std::filesystem::space(dir, ec);
+    if (!ec && sp.available < need_bytes) return "storage";
+    return "io";
+}
+
+static inline void nc_maybe_progress(uint64_t done, uint64_t total, uint64_t& last_rep) {
+    if (total < (32ull << 20)) return;
+    if (done > total) done = total;
+    if (done >= last_rep + (16ull << 20) && done < total) {
+        std::printf("SESSION %llu %llu\n", (unsigned long long)done, (unsigned long long)total);
+        std::fflush(stdout);
+        last_rep = done;
+    }
+}
+
+static bool nc_write_all(std::FILE* fp, const void* src, size_t n, uint64_t& done, uint64_t total, uint64_t& last_rep) {
+    if (n == 0) return true;
+    if (std::fwrite(src, 1, n, fp) != n) return false;
+    done += n;
+    nc_maybe_progress(done, total, last_rep);
+    return true;
+}
+
+static bool nc_read_all(std::FILE* fp, void* dst, size_t n, uint64_t& done, uint64_t total, uint64_t& last_rep) {
+    if (n == 0) return true;
+    if (std::fread(dst, 1, n, fp) != n) return false;
+    done += n;
+    nc_maybe_progress(done, total, last_rep);
+    return true;
+}
+
+static bool nc_dev_to_file(int dev_id, cudaStream_t stream, const void* d_src, size_t nbytes,
+                           std::FILE* fp, NcScopedStage& stage, uint64_t& done, uint64_t total,
+                           uint64_t& last_rep, std::string& err, bool& is_cuda_err) {
+    is_cuda_err = false;
+    if (nbytes == 0) return true;
+    cudaError_t ce = cudaSetDevice(dev_id);
+    if (ce != cudaSuccess) { is_cuda_err = true; err = cudaGetErrorString(ce); return false; }
+    uint8_t* buf = stage.get();
+    const uint8_t* dp = static_cast<const uint8_t*>(d_src);
+    size_t off = 0;
+    while (off < nbytes) {
+        const size_t chunk = std::min(NcScopedStage::kBytes, nbytes - off);
+        ce = cudaMemcpyAsync(buf, dp + off, chunk, cudaMemcpyDeviceToHost, stream);
+        if (ce == cudaSuccess) ce = cudaStreamSynchronize(stream);
+        if (ce != cudaSuccess) {
+            is_cuda_err = true;
+            err = std::string("gpu_d2h_failed: ") + cudaGetErrorString(ce);
+            return false;
+        }
+        if (!nc_write_all(fp, buf, chunk, done, total, last_rep)) {
+            err = "file_write_failed";
+            return false;
+        }
+        off += chunk;
+    }
+    return true;
+}
+
+static bool nc_file_to_dev(int dev_id, cudaStream_t stream, std::FILE* fp, void* d_dst, size_t nbytes,
+                           NcScopedStage& stage, uint64_t& done, uint64_t total, uint64_t& last_rep,
+                           std::string& err) {
+    if (nbytes == 0) return true;
+    cudaError_t ce = cudaSetDevice(dev_id);
+    if (ce != cudaSuccess) { err = cudaGetErrorString(ce); return false; }
+    uint8_t* buf = stage.get();
+    uint8_t* dp = static_cast<uint8_t*>(d_dst);
+    size_t off = 0;
+    while (off < nbytes) {
+        const size_t chunk = std::min(NcScopedStage::kBytes, nbytes - off);
+        if (!nc_read_all(fp, buf, chunk, done, total, last_rep)) {
+            err = "file_read_failed";
+            return false;
+        }
+        ce = cudaMemcpyAsync(dp + off, buf, chunk, cudaMemcpyHostToDevice, stream);
+        if (ce == cudaSuccess) ce = cudaStreamSynchronize(stream);
+        if (ce != cudaSuccess) {
+            err = std::string("gpu_h2d_failed: ") + cudaGetErrorString(ce);
+            return false;
+        }
+        off += chunk;
+    }
+    return true;
+}
+
+}  // namespace
+
+NcEngine::SessionResult NcEngine::save_session(const std::string& path) {
+    NcEngine::SessionResult res;
+    const auto t0 = std::chrono::steady_clock::now();
+    auto fail = [&](const char* kind, const std::string& msg) -> NcEngine::SessionResult {
+        res.ok = false;
+        res.err_kind = kind;
+        res.err_msg = msg;
+        return res;
+    };
+
+    if (!impl_ || impl_->gpus.empty()) return fail("invalid", "engine_not_loaded");
+    if (path.empty()) return fail("invalid", "empty_path");
+    if (cur_pos_ <= 0 || (int)active_tokens_.size() != cur_pos_) return fail("invalid", "no_live_session");
+    if ((int)impl_->prefix_kv.kv_tokens.size() < cur_pos_) return fail("invalid", "kv_tracker_mismatch");
+    for (int i = 0; i < cur_pos_; ++i) {
+        const int tok = active_tokens_[(size_t)i];
+        if (tok < 0) return fail("invalid", "image_session_not_supported");
+        if (impl_->prefix_kv.kv_tokens[(size_t)i] != tok) return fail("invalid", "kv_tracker_mismatch");
+    }
+
+    const size_t q_bytes = (size_t)cfg_.gdp_q_dim() * 3 * 2;
+    const size_t k_bytes = (size_t)cfg_.gdp_k_dim() * 3 * 2;
+    const size_t v_bytes = (size_t)cfg_.gdp_v_dim() * 3 * 2;
+    const size_t s_bytes = (size_t)cfg_.gdp_n_v_heads * cfg_.gdp_v_head_dim * cfg_.gdp_qk_head_dim * sizeof(float);
+    const uint64_t ckpt_gdp_bytes = (uint64_t)cfg_.num_gdp_layers * (uint64_t)(q_bytes + k_bytes + v_bytes + s_bytes);
+    const size_t kv_row_b = nc_kv_row_bytes(cfg_.head_dim, opts_.kv_type);
+    const size_t idx_row_b = (size_t)cfg_.dsa_head_dim * 2;
+
+    // Build canonical dsa_idx -> gpu_slot map.
+    std::vector<int> dsa_gpu((size_t)cfg_.num_dsa_layers, -1);
+    for (const auto& bw : impl_->blocks) {
+        if (bw.spec.mixer == MixerKind::DSA_MQA && bw.spec.dsa_idx >= 0 && bw.spec.dsa_idx < cfg_.num_dsa_layers) {
+            dsa_gpu[(size_t)bw.spec.dsa_idx] = bw.gpu_slot;
+        }
+    }
+    for (int slot : dsa_gpu) {
+        if (slot < 0) return fail("invalid", "dsa_layer_map_incomplete");
+    }
+
+    // Ensure a checkpoint at exact cur_pos_ exists (save into local temporary if not already in impl_->checkpoints).
+    const bool save_mtp = impl_->mtp.loaded && impl_->mtp.pos > 0 && impl_->mtp.pos <= opts_.max_ctx &&
+                          (int)impl_->prefix_kv.mtp_kv_tokens.size() >= impl_->mtp.pos;
+    const uint32_t mtp_pos = save_mtp ? (uint32_t)impl_->mtp.pos : 0u;
+
+    std::vector<const Impl::PrefixCheckpoint*> save_cks;
+    for (const auto& cp : impl_->checkpoints) {
+        if (cp.pos <= 0 || cp.pos > cur_pos_) continue;
+        if ((int)cp.gdp.size() != cfg_.num_gdp_layers || (int)cp.saved_last_h.size() != cfg_.dim) continue;
+        if (!impl_->prefix_kv.checkpoint_valid(cp, impl_->mtp.loaded)) continue;
+        if (save_mtp && cp.mtp_pos > (int)mtp_pos) continue;
+        save_cks.push_back(&cp);
+    }
+    std::sort(save_cks.begin(), save_cks.end(), [](const auto* a, const auto* b) { return a->pos < b->pos; });
+    std::vector<const Impl::PrefixCheckpoint*> uniq_cks;
+    for (const auto* cp : save_cks) {
+        if (uniq_cks.empty() || uniq_cks.back()->pos != cp->pos) uniq_cks.push_back(cp);
+        else uniq_cks.back() = cp;
+    }
+
+    Impl::PrefixCheckpoint live_cp;
+    if (uniq_cks.empty() || uniq_cks.back()->pos != cur_pos_) {
+        live_cp.pos = cur_pos_;
+        live_cp.mtp_pos = (int)mtp_pos;
+        live_cp.tokens = active_tokens_;
+        live_cp.gdp.resize((size_t)cfg_.num_gdp_layers);
+        for (const auto& bw : impl_->blocks) {
+            if (bw.spec.mixer != MixerKind::GDP) continue;
+            auto& g = impl_->gpus[(size_t)bw.gpu_slot];
+            cudaError_t ce = cudaSetDevice(g.dev_id);
+            if (ce != cudaSuccess) return fail("io", cudaGetErrorString(ce));
+            const auto& gs = impl_->gdp_states[(size_t)bw.spec.gdp_idx];
+            auto& snap = live_cp.gdp[(size_t)bw.spec.gdp_idx];
+            snap.q_conv.resize(q_bytes);
+            snap.k_conv.resize(k_bytes);
+            snap.v_conv.resize(v_bytes);
+            snap.ssm.resize(s_bytes);
+            if (ce == cudaSuccess) ce = cudaMemcpyAsync(snap.q_conv.data(), gs.q_conv, q_bytes, cudaMemcpyDeviceToHost, g.stream);
+            if (ce == cudaSuccess) ce = cudaMemcpyAsync(snap.k_conv.data(), gs.k_conv, k_bytes, cudaMemcpyDeviceToHost, g.stream);
+            if (ce == cudaSuccess) ce = cudaMemcpyAsync(snap.v_conv.data(), gs.v_conv, v_bytes, cudaMemcpyDeviceToHost, g.stream);
+            if (ce == cudaSuccess) ce = cudaMemcpyAsync(snap.ssm.data(), gs.ssm, s_bytes, cudaMemcpyDeviceToHost, g.stream);
+            if (ce != cudaSuccess) return fail("io", cudaGetErrorString(ce));
+        }
+        auto& gl = impl_->gpus.back();
+        cudaError_t ce = cudaSetDevice(gl.dev_id);
+        live_cp.saved_last_h.resize((size_t)cfg_.dim);
+        if (ce == cudaSuccess) {
+            ce = cudaMemcpyAsync(live_cp.saved_last_h.data(), gl.d_saved_last_h,
+                                 (size_t)cfg_.dim * 2, cudaMemcpyDeviceToHost, gl.stream);
+        }
+        if (ce != cudaSuccess) return fail("io", cudaGetErrorString(ce));
+        for (auto& g : impl_->gpus) {
+            ce = cudaSetDevice(g.dev_id);
+            if (ce == cudaSuccess) ce = cudaStreamSynchronize(g.stream);
+            if (ce != cudaSuccess) return fail("io", cudaGetErrorString(ce));
+        }
+        uniq_cks.push_back(&live_cp);
+    }
+
+    const uint32_t ntok = (uint32_t)cur_pos_;
+    const uint64_t kv_tok_bytes = (uint64_t)kv_row_b * 2 + (uint64_t)idx_row_b;
+    const uint64_t ckpt_entry_bytes = 8ull + ckpt_gdp_bytes + (uint64_t)cfg_.dim * 2;
+    uint64_t payload_bytes = (uint64_t)ntok * sizeof(int32_t);
+    if (save_mtp) payload_bytes += (uint64_t)mtp_pos * sizeof(int32_t);
+    payload_bytes += (uint64_t)cfg_.num_dsa_layers * (uint64_t)ntok * kv_tok_bytes;
+    if (save_mtp) payload_bytes += (uint64_t)mtp_pos * kv_tok_bytes;
+    payload_bytes += (uint64_t)uniq_cks.size() * ckpt_entry_bytes;
+
+    NcEngineSessionHeader hdr{};
+    std::memcpy(hdr.magic, "NCES0001", 8);
+    hdr.version = 1;
+    hdr.flags = save_mtp ? 1u : 0u;
+    hdr.model_hash = nc_session_model_hash(cfg_, opts_, impl_->is_gguf);
+    hdr.ntok = ntok;
+    hdr.mtp_pos = mtp_pos;
+    hdr.n_dsa = (uint32_t)cfg_.num_dsa_layers;
+    hdr.n_gdp = (uint32_t)cfg_.num_gdp_layers;
+    hdr.n_ckpts = (uint32_t)uniq_cks.size();
+    hdr.kv_type = static_cast<uint32_t>(opts_.kv_type);
+    hdr.kv_row_bytes = (uint32_t)kv_row_b;
+    hdr.idx_row_bytes = (uint32_t)idx_row_b;
+    hdr.dim = (uint32_t)cfg_.dim;
+    hdr.ckpt_gdp_bytes = ckpt_gdp_bytes;
+    hdr.total_payload_bytes = payload_bytes;
+
+    const std::filesystem::path dst_path(path);
+    const std::filesystem::path tmp_path(path + ".tmp");
+    {
+        std::error_code ec;
+        if (dst_path.has_parent_path() && !dst_path.parent_path().empty()) {
+            std::filesystem::create_directories(dst_path.parent_path(), ec);
+        }
+    }
+
+    const uint64_t total_bytes = sizeof(NcEngineSessionHeader) + payload_bytes;
+    std::FILE* fp = std::fopen(tmp_path.string().c_str(), "wb");
+    if (!fp) return fail(nc_write_err_kind(dst_path, total_bytes), "open_tmp_failed");
+
+    uint64_t done = 0, last_rep = 0;
+    auto fail_write = [&](const char* kind, const std::string& msg) -> NcEngine::SessionResult {
+        if (fp) { std::fclose(fp); fp = nullptr; }
+        std::error_code ec;
+        std::filesystem::remove(tmp_path, ec);
+        return fail(kind, msg);
+    };
+
+    if (!nc_write_all(fp, &hdr, sizeof(hdr), done, total_bytes, last_rep)) {
+        return fail_write(nc_write_err_kind(dst_path, total_bytes - done), "write_header_failed");
+    }
+
+    std::vector<int32_t> tok32(ntok);
+    for (uint32_t i = 0; i < ntok; ++i) tok32[i] = (int32_t)active_tokens_[i];
+    if (!nc_write_all(fp, tok32.data(), tok32.size() * sizeof(int32_t), done, total_bytes, last_rep)) {
+        return fail_write(nc_write_err_kind(dst_path, total_bytes - done), "write_tokens_failed");
+    }
+
+    if (save_mtp) {
+        std::vector<int32_t> mtok32(mtp_pos);
+        for (uint32_t i = 0; i < mtp_pos; ++i) mtok32[i] = (int32_t)impl_->prefix_kv.mtp_kv_tokens[i];
+        if (!nc_write_all(fp, mtok32.data(), mtok32.size() * sizeof(int32_t), done, total_bytes, last_rep)) {
+            return fail_write(nc_write_err_kind(dst_path, total_bytes - done), "write_mtp_tokens_failed");
+        }
+    }
+
+    NcScopedStage stage;
+    std::string io_err;
+    bool cuda_err = false;
+    const size_t kv_bytes = (size_t)ntok * kv_row_b;
+    const size_t idx_bytes = (size_t)ntok * idx_row_b;
+    for (int d = 0; d < cfg_.num_dsa_layers; ++d) {
+        auto& g = impl_->gpus[(size_t)dsa_gpu[(size_t)d]];
+        const auto& dc = impl_->dsa_caches[(size_t)d];
+        if (!nc_dev_to_file(g.dev_id, g.stream, dc.k_cache, kv_bytes, fp, stage, done, total_bytes, last_rep, io_err, cuda_err) ||
+            !nc_dev_to_file(g.dev_id, g.stream, dc.v_cache, kv_bytes, fp, stage, done, total_bytes, last_rep, io_err, cuda_err) ||
+            !nc_dev_to_file(g.dev_id, g.stream, dc.idx_k_cache, idx_bytes, fp, stage, done, total_bytes, last_rep, io_err, cuda_err)) {
+            return fail_write(cuda_err ? "io" : nc_write_err_kind(dst_path, total_bytes - done), io_err);
+        }
+    }
+
+    if (save_mtp) {
+        auto& gm = impl_->gpus[(size_t)impl_->mtp.gpu_slot];
+        const auto& mc = impl_->mtp.cache;
+        const size_t mkv_bytes = (size_t)mtp_pos * kv_row_b;
+        const size_t midx_bytes = (size_t)mtp_pos * idx_row_b;
+        if (!nc_dev_to_file(gm.dev_id, gm.stream, mc.k_cache, mkv_bytes, fp, stage, done, total_bytes, last_rep, io_err, cuda_err) ||
+            !nc_dev_to_file(gm.dev_id, gm.stream, mc.v_cache, mkv_bytes, fp, stage, done, total_bytes, last_rep, io_err, cuda_err) ||
+            !nc_dev_to_file(gm.dev_id, gm.stream, mc.idx_k_cache, midx_bytes, fp, stage, done, total_bytes, last_rep, io_err, cuda_err)) {
+            return fail_write(cuda_err ? "io" : nc_write_err_kind(dst_path, total_bytes - done), io_err);
+        }
+    }
+
+    for (const auto* cp : uniq_cks) {
+        const uint32_t ck_meta[2] = {(uint32_t)cp->pos, save_mtp ? (uint32_t)std::max(0, cp->mtp_pos) : 0u};
+        if (!nc_write_all(fp, ck_meta, sizeof(ck_meta), done, total_bytes, last_rep)) {
+            return fail_write(nc_write_err_kind(dst_path, total_bytes - done), "write_ckpt_meta_failed");
+        }
+        for (int gi = 0; gi < cfg_.num_gdp_layers; ++gi) {
+            const auto& snap = cp->gdp[(size_t)gi];
+            if (snap.q_conv.size() != q_bytes || snap.k_conv.size() != k_bytes ||
+                snap.v_conv.size() != v_bytes || snap.ssm.size() != s_bytes) {
+                return fail_write("io", "ckpt_gdp_size_mismatch");
+            }
+            if (!nc_write_all(fp, snap.q_conv.data(), q_bytes, done, total_bytes, last_rep) ||
+                !nc_write_all(fp, snap.k_conv.data(), k_bytes, done, total_bytes, last_rep) ||
+                !nc_write_all(fp, snap.v_conv.data(), v_bytes, done, total_bytes, last_rep) ||
+                !nc_write_all(fp, snap.ssm.data(), s_bytes, done, total_bytes, last_rep)) {
+                return fail_write(nc_write_err_kind(dst_path, total_bytes - done), "write_ckpt_gdp_failed");
+            }
+        }
+        if (!nc_write_all(fp, cp->saved_last_h.data(), (size_t)cfg_.dim * 2, done, total_bytes, last_rep)) {
+            return fail_write(nc_write_err_kind(dst_path, total_bytes - done), "write_ckpt_lasth_failed");
+        }
+    }
+
+    const bool flush_ok = (std::fflush(fp) == 0);
+    const bool close_ok = (std::fclose(fp) == 0);
+    fp = nullptr;
+    if (!flush_ok || !close_ok || done != total_bytes) {
+        return fail_write(nc_write_err_kind(dst_path, 4096), "flush_or_close_failed");
+    }
+
+    std::error_code ec;
+#if defined(_WIN32)
+    std::filesystem::remove(dst_path, ec);
+    ec.clear();
+#endif
+    std::filesystem::rename(tmp_path, dst_path, ec);
+    if (ec) {
+        std::error_code ec2;
+        std::filesystem::remove(tmp_path, ec2);
+        return fail("io", std::string("rename_failed: ") + ec.message());
+    }
+
+    res.ok = true;
+    res.tokens = (int)ntok;
+    res.bytes = total_bytes;
+    res.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (!std::isfinite(res.ms) || res.ms < 0.0) res.ms = 0.0;
+    return res;
+}
+
+NcEngine::SessionResult NcEngine::restore_session(const std::string& path) {
+    NcEngine::SessionResult res;
+    const auto t0 = std::chrono::steady_clock::now();
+    auto fail = [&](const char* kind, const std::string& msg) -> NcEngine::SessionResult {
+        res.ok = false;
+        res.err_kind = kind;
+        res.err_msg = msg;
+        return res;
+    };
+
+    if (!impl_ || impl_->gpus.empty()) return fail("invalid", "engine_not_loaded");
+    if (path.empty()) return fail("invalid", "empty_path");
+
+    const std::filesystem::path src_path(path);
+    std::error_code ec;
+    if (!std::filesystem::exists(src_path, ec)) return fail("invalid", "file_not_found");
+    const uint64_t file_size = std::filesystem::file_size(src_path, ec);
+    if (ec || file_size < sizeof(NcEngineSessionHeader)) return fail("invalid", "file_truncated");
+
+    std::FILE* fp = std::fopen(src_path.string().c_str(), "rb");
+    if (!fp) return fail("io", "open_failed");
+    auto close_only = [&]() { if (fp) { std::fclose(fp); fp = nullptr; } };
+
+    uint64_t done = 0, last_rep = 0;
+    NcEngineSessionHeader hdr{};
+    if (!nc_read_all(fp, &hdr, sizeof(hdr), done, file_size, last_rep)) {
+        close_only();
+        return fail("io", "read_header_failed");
+    }
+
+    const size_t q_bytes = (size_t)cfg_.gdp_q_dim() * 3 * 2;
+    const size_t k_bytes = (size_t)cfg_.gdp_k_dim() * 3 * 2;
+    const size_t v_bytes = (size_t)cfg_.gdp_v_dim() * 3 * 2;
+    const size_t s_bytes = (size_t)cfg_.gdp_n_v_heads * cfg_.gdp_v_head_dim * cfg_.gdp_qk_head_dim * sizeof(float);
+    const uint64_t ckpt_gdp_bytes = (uint64_t)cfg_.num_gdp_layers * (uint64_t)(q_bytes + k_bytes + v_bytes + s_bytes);
+    const size_t kv_row_b = nc_kv_row_bytes(cfg_.head_dim, opts_.kv_type);
+    const size_t idx_row_b = (size_t)cfg_.dsa_head_dim * 2;
+    const uint64_t cur_hash = nc_session_model_hash(cfg_, opts_, impl_->is_gguf);
+
+    if (std::memcmp(hdr.magic, "NCES0001", 8) != 0 || hdr.version != 1) {
+        close_only();
+        return fail("invalid", "bad_magic_or_version");
+    }
+    if (hdr.model_hash != cur_hash ||
+        hdr.n_dsa != (uint32_t)cfg_.num_dsa_layers ||
+        hdr.n_gdp != (uint32_t)cfg_.num_gdp_layers ||
+        hdr.kv_type != static_cast<uint32_t>(opts_.kv_type) ||
+        hdr.kv_row_bytes != (uint32_t)kv_row_b ||
+        hdr.idx_row_bytes != (uint32_t)idx_row_b ||
+        hdr.dim != (uint32_t)cfg_.dim ||
+        hdr.ckpt_gdp_bytes != ckpt_gdp_bytes) {
+        close_only();
+        return fail("invalid", "model_or_kv_mismatch");
+    }
+    if (hdr.ntok == 0 || hdr.n_ckpts == 0) {
+        close_only();
+        return fail("invalid", "empty_session");
+    }
+    if ((int)hdr.ntok > opts_.max_ctx) {
+        close_only();
+        return fail("memory", "session_exceeds_ctx");
+    }
+    const bool file_has_mtp = (hdr.flags & 1u) != 0 && hdr.mtp_pos > 0;
+    const uint64_t kv_tok_bytes = (uint64_t)kv_row_b * 2 + (uint64_t)idx_row_b;
+    const uint64_t ckpt_entry_bytes = 8ull + ckpt_gdp_bytes + (uint64_t)cfg_.dim * 2;
+    const uint64_t expected_payload =
+        (uint64_t)hdr.ntok * sizeof(int32_t) +
+        (file_has_mtp ? (uint64_t)hdr.mtp_pos * sizeof(int32_t) : 0ull) +
+        (uint64_t)cfg_.num_dsa_layers * (uint64_t)hdr.ntok * kv_tok_bytes +
+        (file_has_mtp ? (uint64_t)hdr.mtp_pos * kv_tok_bytes : 0ull) +
+        (uint64_t)hdr.n_ckpts * ckpt_entry_bytes;
+    if (hdr.total_payload_bytes != expected_payload ||
+        sizeof(NcEngineSessionHeader) + expected_payload != file_size) {
+        close_only();
+        return fail("invalid", "file_size_mismatch");
+    }
+
+    // Read & validate token IDs BEFORE touching GPU state.
+    std::vector<int32_t> tok32(hdr.ntok);
+    if (!nc_read_all(fp, tok32.data(), tok32.size() * sizeof(int32_t), done, file_size, last_rep)) {
+        close_only();
+        return fail("io", "read_tokens_failed");
+    }
+    std::vector<int> live_tokens(hdr.ntok);
+    for (uint32_t i = 0; i < hdr.ntok; ++i) {
+        if (tok32[i] < 0 || tok32[i] >= cfg_.vocab_size) {
+            close_only();
+            return fail("invalid", "bad_token_id");
+        }
+        live_tokens[i] = (int)tok32[i];
+    }
+
+    const bool restore_mtp = file_has_mtp && impl_->mtp.loaded && (int)hdr.mtp_pos <= opts_.max_ctx;
+    std::vector<int> mtp_tokens;
+    if (file_has_mtp) {
+        if (restore_mtp) {
+            std::vector<int32_t> mtok32(hdr.mtp_pos);
+            if (!nc_read_all(fp, mtok32.data(), mtok32.size() * sizeof(int32_t), done, file_size, last_rep)) {
+                close_only();
+                return fail("io", "read_mtp_tokens_failed");
+            }
+            mtp_tokens.resize(hdr.mtp_pos);
+            for (uint32_t i = 0; i < hdr.mtp_pos; ++i) mtp_tokens[i] = (int)mtok32[i];
+        } else {
+            const uint64_t skip = (uint64_t)hdr.mtp_pos * sizeof(int32_t);
+            if (nc_fseek64(fp, (int64_t)skip, SEEK_CUR) != 0) {
+                close_only();
+                return fail("io", "seek_mtp_tokens_failed");
+            }
+            done += skip;
+        }
+    }
+
+    std::vector<int> dsa_gpu((size_t)cfg_.num_dsa_layers, -1);
+    for (const auto& bw : impl_->blocks) {
+        if (bw.spec.mixer == MixerKind::DSA_MQA && bw.spec.dsa_idx >= 0 && bw.spec.dsa_idx < cfg_.num_dsa_layers) {
+            dsa_gpu[(size_t)bw.spec.dsa_idx] = bw.gpu_slot;
+        }
+    }
+    for (int slot : dsa_gpu) {
+        if (slot < 0) { close_only(); return fail("invalid", "dsa_layer_map_incomplete"); }
+    }
+
+    // Ensure elastic VMM KV memory BEFORE overwriting GPU KV.
+    const int need_tok = restore_mtp ? std::max((int)hdr.ntok, (int)hdr.mtp_pos) : (int)hdr.ntok;
+    std::string map_err;
+    if (!impl_->ensure_kv_mapped(need_tok, cfg_, opts_, stats_, map_err)) {
+        close_only();
+        return fail("memory", map_err.empty() ? "elastic_kv_oom" : map_err);
+    }
+
+    // Past this point we overwrite GPU KV; clean-reset on any failure so the engine remains in step.
+    auto abort_dirty = [&](const char* kind, const std::string& msg) -> NcEngine::SessionResult {
+        close_only();
+        reset_state();
+        impl_->prefix_kv.clear();
+        impl_->checkpoints.clear();
+        return fail(kind, msg);
+    };
+
+    NcScopedStage stage;
+    std::string io_err;
+    const size_t kv_bytes = (size_t)hdr.ntok * kv_row_b;
+    const size_t idx_bytes = (size_t)hdr.ntok * idx_row_b;
+    for (int d = 0; d < cfg_.num_dsa_layers; ++d) {
+        auto& g = impl_->gpus[(size_t)dsa_gpu[(size_t)d]];
+        auto& dc = impl_->dsa_caches[(size_t)d];
+        if (!nc_file_to_dev(g.dev_id, g.stream, fp, dc.k_cache, kv_bytes, stage, done, file_size, last_rep, io_err) ||
+            !nc_file_to_dev(g.dev_id, g.stream, fp, dc.v_cache, kv_bytes, stage, done, file_size, last_rep, io_err) ||
+            !nc_file_to_dev(g.dev_id, g.stream, fp, dc.idx_k_cache, idx_bytes, stage, done, file_size, last_rep, io_err)) {
+            return abort_dirty("io", io_err);
+        }
+    }
+
+    if (file_has_mtp) {
+        if (restore_mtp) {
+            auto& gm = impl_->gpus[(size_t)impl_->mtp.gpu_slot];
+            auto& mc = impl_->mtp.cache;
+            const size_t mkv_bytes = (size_t)hdr.mtp_pos * kv_row_b;
+            const size_t midx_bytes = (size_t)hdr.mtp_pos * idx_row_b;
+            if (!nc_file_to_dev(gm.dev_id, gm.stream, fp, mc.k_cache, mkv_bytes, stage, done, file_size, last_rep, io_err) ||
+                !nc_file_to_dev(gm.dev_id, gm.stream, fp, mc.v_cache, mkv_bytes, stage, done, file_size, last_rep, io_err) ||
+                !nc_file_to_dev(gm.dev_id, gm.stream, fp, mc.idx_k_cache, midx_bytes, stage, done, file_size, last_rep, io_err)) {
+                return abort_dirty("io", io_err);
+            }
+        } else {
+            const uint64_t skip = (uint64_t)hdr.mtp_pos * kv_tok_bytes;
+            if (nc_fseek64(fp, (int64_t)skip, SEEK_CUR) != 0) return abort_dirty("io", "seek_mtp_kv_failed");
+            done += skip;
+        }
+    }
+
+    const uint32_t keep_cap = (uint32_t)Impl::kMaxCheckpoints;
+    auto should_keep = [&](uint32_t idx) -> bool {
+        if (hdr.n_ckpts <= keep_cap) return true;
+        if (keep_cap <= 1) return idx + 1 == hdr.n_ckpts;
+        if (idx == 0) return true;
+        return idx >= hdr.n_ckpts - (keep_cap - 1);
+    };
+
+    std::vector<Impl::PrefixCheckpoint> cks_new;
+    cks_new.reserve(std::min(hdr.n_ckpts, keep_cap));
+    uint32_t prev_pos = 0;
+    for (uint32_t ci = 0; ci < hdr.n_ckpts; ++ci) {
+        uint32_t ck_meta[2] = {0, 0};
+        if (!nc_read_all(fp, ck_meta, sizeof(ck_meta), done, file_size, last_rep)) {
+            return abort_dirty("io", "read_ckpt_meta_failed");
+        }
+        const uint32_t ck_pos = ck_meta[0];
+        const uint32_t ck_mtp = ck_meta[1];
+        if (ck_pos == 0 || ck_pos > hdr.ntok || ck_pos <= prev_pos) {
+            return abort_dirty("invalid", "corrupt_ckpt_order");
+        }
+        if (restore_mtp && ck_mtp > hdr.mtp_pos) {
+            return abort_dirty("invalid", "corrupt_ckpt_mtp_pos");
+        }
+        prev_pos = ck_pos;
+        if (!should_keep(ci)) {
+            const uint64_t skip = ckpt_gdp_bytes + (uint64_t)cfg_.dim * 2;
+            if (nc_fseek64(fp, (int64_t)skip, SEEK_CUR) != 0) return abort_dirty("io", "seek_ckpt_failed");
+            done += skip;
+            continue;
+        }
+
+        Impl::PrefixCheckpoint cp;
+        cp.pos = (int)ck_pos;
+        cp.mtp_pos = restore_mtp ? (int)ck_mtp : 0;
+        cp.tokens.assign(live_tokens.begin(), live_tokens.begin() + ck_pos);
+        if (restore_mtp && cp.mtp_pos > 0) {
+            cp.mtp_tokens.assign(mtp_tokens.begin(), mtp_tokens.begin() + cp.mtp_pos);
+        }
+        cp.gdp.resize((size_t)cfg_.num_gdp_layers);
+        for (int gi = 0; gi < cfg_.num_gdp_layers; ++gi) {
+            auto& snap = cp.gdp[(size_t)gi];
+            snap.q_conv.resize(q_bytes);
+            snap.k_conv.resize(k_bytes);
+            snap.v_conv.resize(v_bytes);
+            snap.ssm.resize(s_bytes);
+            if (!nc_read_all(fp, snap.q_conv.data(), q_bytes, done, file_size, last_rep) ||
+                !nc_read_all(fp, snap.k_conv.data(), k_bytes, done, file_size, last_rep) ||
+                !nc_read_all(fp, snap.v_conv.data(), v_bytes, done, file_size, last_rep) ||
+                !nc_read_all(fp, snap.ssm.data(), s_bytes, done, file_size, last_rep)) {
+                return abort_dirty("io", "read_ckpt_gdp_failed");
+            }
+        }
+        cp.saved_last_h.resize((size_t)cfg_.dim);
+        if (!nc_read_all(fp, cp.saved_last_h.data(), (size_t)cfg_.dim * 2, done, file_size, last_rep)) {
+            return abort_dirty("io", "read_ckpt_lasth_failed");
+        }
+        cks_new.push_back(std::move(cp));
+    }
+
+    const int64_t end_pos = nc_ftell64(fp);
+    close_only();
+    if (cks_new.empty() || cks_new.back().pos != (int)hdr.ntok || end_pos != (int64_t)file_size) {
+        return abort_dirty("invalid", "ckpt_tail_mismatch");
+    }
+
+    // Upload the final checkpoint's GDP states + saved_last_h so GPU state is live at hdr.ntok.
+    const auto& tail = cks_new.back();
+    for (const auto& bw : impl_->blocks) {
+        if (bw.spec.mixer != MixerKind::GDP) continue;
+        auto& g = impl_->gpus[(size_t)bw.gpu_slot];
+        cudaError_t ce = cudaSetDevice(g.dev_id);
+        auto& gs = impl_->gdp_states[(size_t)bw.spec.gdp_idx];
+        const auto& snap = tail.gdp[(size_t)bw.spec.gdp_idx];
+        if (ce == cudaSuccess) ce = cudaMemcpyAsync(gs.q_conv, snap.q_conv.data(), q_bytes, cudaMemcpyHostToDevice, g.stream);
+        if (ce == cudaSuccess) ce = cudaMemcpyAsync(gs.k_conv, snap.k_conv.data(), k_bytes, cudaMemcpyHostToDevice, g.stream);
+        if (ce == cudaSuccess) ce = cudaMemcpyAsync(gs.v_conv, snap.v_conv.data(), v_bytes, cudaMemcpyHostToDevice, g.stream);
+        if (ce == cudaSuccess) ce = cudaMemcpyAsync(gs.ssm, snap.ssm.data(), s_bytes, cudaMemcpyHostToDevice, g.stream);
+        if (ce != cudaSuccess) return abort_dirty("io", cudaGetErrorString(ce));
+    }
+    auto& gl = impl_->gpus.back();
+    {
+        cudaError_t ce = cudaSetDevice(gl.dev_id);
+        if (ce == cudaSuccess) {
+            ce = cudaMemcpyAsync(gl.d_saved_last_h, tail.saved_last_h.data(),
+                                 (size_t)cfg_.dim * 2, cudaMemcpyHostToDevice, gl.stream);
+        }
+        if (ce != cudaSuccess) return abort_dirty("io", cudaGetErrorString(ce));
+    }
+    for (auto& g : impl_->gpus) {
+        cudaError_t ce = cudaSetDevice(g.dev_id);
+        if (ce == cudaSuccess) ce = cudaStreamSynchronize(g.stream);
+        if (ce != cudaSuccess) return abort_dirty("io", cudaGetErrorString(ce));
+    }
+
+    cur_pos_ = (int)hdr.ntok;
+    active_tokens_ = live_tokens;
+    impl_->prefix_kv.kv_tokens = std::move(live_tokens);
+    if (restore_mtp) {
+        impl_->mtp.pos = (int)hdr.mtp_pos;
+        impl_->prefix_kv.mtp_kv_tokens = std::move(mtp_tokens);
+    } else {
+        if (impl_->mtp.loaded) impl_->mtp.pos = 0;
+        impl_->prefix_kv.mtp_kv_tokens.clear();
+    }
+    impl_->checkpoints = std::move(cks_new);
+    if (impl_->suffix_drafter) {
+        impl_->suffix_drafter->reset();
+        impl_->suffix_synced_len = 0;
+    }
+    impl_->mtp_accept_ema = 0.70;
+    impl_->mtp_eff_depth = opts_.mtp_depth;
+    impl_->mtp_cooldown = 0;
+
+    res.ok = true;
+    res.tokens = (int)hdr.ntok;
+    res.bytes = file_size;
+    res.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (!std::isfinite(res.ms) || res.ms < 0.0) res.ms = 0.0;
+    return res;
+}
