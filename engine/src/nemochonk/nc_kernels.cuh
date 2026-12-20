@@ -222,12 +222,14 @@ enum class NcKvType : uint8_t {
     BF16 = 0,
     Q8_0 = 1,
     Q4_0 = 2,
+    F16  = 3,
 };
 
 inline size_t nc_kv_row_bytes(int head_dim, NcKvType kv_type) {
     switch (kv_type) {
         case NcKvType::Q8_0: return (size_t)(head_dim / 32) * 34u;
         case NcKvType::Q4_0: return (size_t)(head_dim / 32) * 18u;
+        case NcKvType::F16:
         case NcKvType::BF16:
         default:             return (size_t)head_dim * sizeof(uint16_t);
     }
@@ -237,6 +239,7 @@ inline const char* nc_kv_type_name(NcKvType kv_type) {
     switch (kv_type) {
         case NcKvType::Q8_0: return "q8_0";
         case NcKvType::Q4_0: return "q4_0";
+        case NcKvType::F16:  return "fp16";
         case NcKvType::BF16:
         default:             return "bf16";
     }
@@ -245,7 +248,8 @@ inline const char* nc_kv_type_name(NcKvType kv_type) {
 void nc_kv_cache_append(const __nv_bfloat16* k, const __nv_bfloat16* v,
                         void* k_cache, void* v_cache,
                         int pos_start, int T, int head_dim, cudaStream_t stream,
-                        NcKvType kv_type = NcKvType::BF16);
+                        NcKvType kv_type = NcKvType::BF16,
+                        int kv_cap = 0);
 
 void nc_idx_k_cache_append(const __nv_bfloat16* k_idx, __nv_bfloat16* idx_k_cache,
                            int pos_start, int T, int idx_dim, cudaStream_t stream);
@@ -266,7 +270,10 @@ void nc_mqa_attention(const __nv_bfloat16* q,
                       cudaStream_t stream,
                       uint8_t* out_act_q8 = nullptr,
                       NcKvType kv_type = NcKvType::BF16,
-                      bool use_tc = false);
+                      bool use_tc = false,
+                      const void* k_stage = nullptr,
+                      const void* v_stage = nullptr,
+                      int forced_n_splits = 0);
 
 // ---- Latent Shortcut MoE Router & Native CUDA MXFP4 / K-Quant / Strata S_K Routed Experts ----
 void nc_moe_router_topk(const float* router_logits, const float* router_biases,

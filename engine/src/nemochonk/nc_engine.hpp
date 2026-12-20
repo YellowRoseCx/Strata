@@ -46,7 +46,9 @@ struct NcEngineOpts {
     int lookup_max_t = 5;               // --lookup-max-t N: max suffix-lookup draft tokens (1..5)
     bool elastic = false;               // --elastic: CUDA VMM dynamic KV <-> experts borrowing
     int kv_init_tokens = 4096;          // --kv-init: initial mapped KV tokens when elastic=true
-    NcKvType kv_type = NcKvType::BF16;  // --kv: DSA K/V cache format (bf16 | q8_0 | q4_0)
+    NcKvType kv_type = NcKvType::BF16;  // --kv: DSA K/V cache format (bf16 | fp16 | q8_0 | q4_0)
+    std::string kv_disk_dir;            // --kv-disk-dir PATH: opt-in io_uring+O_DIRECT sparse K/V disk store
+    int kv_gpu_tokens = -1;             // --kv-gpu-tokens N: recent GPU K/V window when kv_disk_dir set (-1 = auto 32768)
     std::string mmproj_path;            // --mmproj PATH: optional GGUF Pixtral vision projector
     std::string dump_taps_dir;          // optional directory to dump FP32 layer taps for parity checks
     bool quiet = false;
@@ -66,12 +68,20 @@ struct NcStats {
     uint64_t lookup_steps = 0;
     uint64_t elastic_borrows = 0;
     uint64_t elastic_returns = 0;
+    uint64_t kv_gpu_hits = 0;
+    uint64_t kv_disk_misses = 0;
+    uint64_t kv_disk_pages_read = 0;
+    uint64_t kv_disk_pages_written = 0;
+    double   kv_disk_read_ms = 0.0;
+    double   kv_disk_write_ms = 0.0;
 
     void reset() {
         total_expert_lookups = vram_expert_hits = peer_expert_hits = cpu_expert_misses = lru_promotions = 0;
         mtp_drafted = mtp_accepted = mtp_steps = 0;
         lookup_drafted = lookup_accepted = lookup_steps = 0;
         elastic_borrows = elastic_returns = 0;
+        kv_gpu_hits = kv_disk_misses = kv_disk_pages_read = kv_disk_pages_written = 0;
+        kv_disk_read_ms = kv_disk_write_ms = 0.0;
     }
 };
 

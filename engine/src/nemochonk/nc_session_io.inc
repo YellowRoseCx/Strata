@@ -209,6 +209,93 @@ static bool nc_file_to_dev(int dev_id, cudaStream_t stream, std::FILE* fp, void*
     return true;
 }
 
+static bool nc_kv_disk_to_file(NcKvDiskStore& disk, int layer, bool is_v, int ntok, size_t kv_row_b,
+                               std::FILE* fp, NcScopedStage& stage, uint64_t& done, uint64_t total,
+                               uint64_t& last_rep, std::string& err) {
+    if (ntok <= 0) return true;
+    uint8_t* buf = stage.get();
+    const int chunk_toks = std::max(1, (int)(NcScopedStage::kBytes / kv_row_b));
+    for (int pos0 = 0; pos0 < ntok; pos0 += chunk_toks) {
+        const int cnt = std::min(chunk_toks, ntok - pos0);
+        if (!disk.read_range(layer, pos0, cnt, is_v ? nullptr : buf, is_v ? buf : nullptr, err)) {
+            return false;
+        }
+        if (!nc_write_all(fp, buf, (size_t)cnt * kv_row_b, done, total, last_rep)) {
+            err = "file_write_failed";
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool nc_file_to_kv_disk(NcKvDiskStore& disk, int dev_id, cudaStream_t stream, DsaCache& dc,
+                               int ntok, size_t kv_row_b, std::FILE* fp, uint64_t& done, uint64_t total,
+                               uint64_t& last_rep, std::string& err) {
+    if (ntok <= 0) return true;
+    const int64_t k_off = nc_ftell64(fp);
+    const int64_t kv_bytes = (int64_t)ntok * (int64_t)kv_row_b;
+    const int64_t v_off = k_off + kv_bytes;
+    const int64_t end_off = v_off + kv_bytes;
+    if (k_off < 0) { err = "ftell_failed"; return false; }
+
+    const int chunk_toks = std::min(ntok, 4096);
+    std::vector<uint8_t> k_buf((size_t)chunk_toks * kv_row_b);
+    std::vector<uint8_t> v_buf((size_t)chunk_toks * kv_row_b);
+    std::fill(dc.gpu_slot_tok.begin(), dc.gpu_slot_tok.end(), -1);
+    const int ring_lo = (dc.gpu_kv_cap > 0) ? std::max(0, ntok - dc.gpu_kv_cap) : ntok;
+
+    cudaError_t ce = cudaSetDevice(dev_id);
+    if (ce != cudaSuccess) { err = cudaGetErrorString(ce); return false; }
+
+    for (int pos0 = 0; pos0 < ntok; pos0 += chunk_toks) {
+        const int cnt = std::min(chunk_toks, ntok - pos0);
+        const size_t bytes = (size_t)cnt * kv_row_b;
+        if (nc_fseek64(fp, k_off + (int64_t)pos0 * (int64_t)kv_row_b, SEEK_SET) != 0 ||
+            !nc_read_all(fp, k_buf.data(), bytes, done, total, last_rep)) {
+            err = "file_read_failed";
+            return false;
+        }
+        if (nc_fseek64(fp, v_off + (int64_t)pos0 * (int64_t)kv_row_b, SEEK_SET) != 0 ||
+            !nc_read_all(fp, v_buf.data(), bytes, done, total, last_rep)) {
+            err = "file_read_failed";
+            return false;
+        }
+        if (!disk.append(dc.disk_layer_id, pos0, cnt, k_buf.data(), v_buf.data(), nullptr, nullptr, err)) {
+            return false;
+        }
+        if (dc.gpu_kv_cap > 0 && pos0 + cnt > ring_lo) {
+            const int u0 = std::max(pos0, ring_lo);
+            const int u_cnt = (pos0 + cnt) - u0;
+            const int src_off = u0 - pos0;
+            const int slot0 = u0 % dc.gpu_kv_cap;
+            const int first = std::min(u_cnt, dc.gpu_kv_cap - slot0);
+            const int second = u_cnt - first;
+            uint8_t* kc = static_cast<uint8_t*>(dc.k_cache);
+            uint8_t* vc = static_cast<uint8_t*>(dc.v_cache);
+            ce = cudaMemcpyAsync(kc + (size_t)slot0 * kv_row_b, k_buf.data() + (size_t)src_off * kv_row_b,
+                                 (size_t)first * kv_row_b, cudaMemcpyHostToDevice, stream);
+            if (ce == cudaSuccess)
+                ce = cudaMemcpyAsync(vc + (size_t)slot0 * kv_row_b, v_buf.data() + (size_t)src_off * kv_row_b,
+                                     (size_t)first * kv_row_b, cudaMemcpyHostToDevice, stream);
+            if (ce == cudaSuccess && second > 0) {
+                ce = cudaMemcpyAsync(kc, k_buf.data() + (size_t)(src_off + first) * kv_row_b,
+                                     (size_t)second * kv_row_b, cudaMemcpyHostToDevice, stream);
+                if (ce == cudaSuccess)
+                    ce = cudaMemcpyAsync(vc, v_buf.data() + (size_t)(src_off + first) * kv_row_b,
+                                         (size_t)second * kv_row_b, cudaMemcpyHostToDevice, stream);
+            }
+            if (ce == cudaSuccess) ce = cudaStreamSynchronize(stream);
+            if (ce != cudaSuccess) { err = std::string("gpu_h2d_failed: ") + cudaGetErrorString(ce); return false; }
+            for (int j = 0; j < u_cnt; ++j) {
+                dc.gpu_slot_tok[(size_t)((u0 + j) % dc.gpu_kv_cap)] = u0 + j;
+            }
+        }
+    }
+    dc.gpu_high_water = ntok;
+    if (nc_fseek64(fp, end_off, SEEK_SET) != 0) { err = "seek_kv_end_failed"; return false; }
+    return true;
+}
+
 }  // namespace
 
 NcEngine::SessionResult NcEngine::save_session(const std::string& path) {
@@ -382,9 +469,16 @@ NcEngine::SessionResult NcEngine::save_session(const std::string& path) {
     for (int d = 0; d < cfg_.num_dsa_layers; ++d) {
         auto& g = impl_->gpus[(size_t)dsa_gpu[(size_t)d]];
         const auto& dc = impl_->dsa_caches[(size_t)d];
-        if (!nc_dev_to_file(g.dev_id, g.stream, dc.k_cache, kv_bytes, fp, stage, done, total_bytes, last_rep, io_err, cuda_err) ||
-            !nc_dev_to_file(g.dev_id, g.stream, dc.v_cache, kv_bytes, fp, stage, done, total_bytes, last_rep, io_err, cuda_err) ||
-            !nc_dev_to_file(g.dev_id, g.stream, dc.idx_k_cache, idx_bytes, fp, stage, done, total_bytes, last_rep, io_err, cuda_err)) {
+        const bool disk_kv = (dc.disk_layer_id >= 0 && impl_->kv_disk && impl_->kv_disk->is_open());
+        if (disk_kv) {
+            if (!nc_kv_disk_to_file(*impl_->kv_disk, dc.disk_layer_id, false, (int)ntok, kv_row_b, fp, stage, done, total_bytes, last_rep, io_err) ||
+                !nc_kv_disk_to_file(*impl_->kv_disk, dc.disk_layer_id, true,  (int)ntok, kv_row_b, fp, stage, done, total_bytes, last_rep, io_err) ||
+                !nc_dev_to_file(g.dev_id, g.stream, dc.idx_k_cache, idx_bytes, fp, stage, done, total_bytes, last_rep, io_err, cuda_err)) {
+                return fail_write(cuda_err ? "io" : nc_write_err_kind(dst_path, total_bytes - done), io_err);
+            }
+        } else if (!nc_dev_to_file(g.dev_id, g.stream, dc.k_cache, kv_bytes, fp, stage, done, total_bytes, last_rep, io_err, cuda_err) ||
+                   !nc_dev_to_file(g.dev_id, g.stream, dc.v_cache, kv_bytes, fp, stage, done, total_bytes, last_rep, io_err, cuda_err) ||
+                   !nc_dev_to_file(g.dev_id, g.stream, dc.idx_k_cache, idx_bytes, fp, stage, done, total_bytes, last_rep, io_err, cuda_err)) {
             return fail_write(cuda_err ? "io" : nc_write_err_kind(dst_path, total_bytes - done), io_err);
         }
     }
@@ -394,9 +488,16 @@ NcEngine::SessionResult NcEngine::save_session(const std::string& path) {
         const auto& mc = impl_->mtp.cache;
         const size_t mkv_bytes = (size_t)mtp_pos * kv_row_b;
         const size_t midx_bytes = (size_t)mtp_pos * idx_row_b;
-        if (!nc_dev_to_file(gm.dev_id, gm.stream, mc.k_cache, mkv_bytes, fp, stage, done, total_bytes, last_rep, io_err, cuda_err) ||
-            !nc_dev_to_file(gm.dev_id, gm.stream, mc.v_cache, mkv_bytes, fp, stage, done, total_bytes, last_rep, io_err, cuda_err) ||
-            !nc_dev_to_file(gm.dev_id, gm.stream, mc.idx_k_cache, midx_bytes, fp, stage, done, total_bytes, last_rep, io_err, cuda_err)) {
+        const bool disk_kv = (mc.disk_layer_id >= 0 && impl_->kv_disk && impl_->kv_disk->is_open());
+        if (disk_kv) {
+            if (!nc_kv_disk_to_file(*impl_->kv_disk, mc.disk_layer_id, false, (int)mtp_pos, kv_row_b, fp, stage, done, total_bytes, last_rep, io_err) ||
+                !nc_kv_disk_to_file(*impl_->kv_disk, mc.disk_layer_id, true,  (int)mtp_pos, kv_row_b, fp, stage, done, total_bytes, last_rep, io_err) ||
+                !nc_dev_to_file(gm.dev_id, gm.stream, mc.idx_k_cache, midx_bytes, fp, stage, done, total_bytes, last_rep, io_err, cuda_err)) {
+                return fail_write(cuda_err ? "io" : nc_write_err_kind(dst_path, total_bytes - done), io_err);
+            }
+        } else if (!nc_dev_to_file(gm.dev_id, gm.stream, mc.k_cache, mkv_bytes, fp, stage, done, total_bytes, last_rep, io_err, cuda_err) ||
+                   !nc_dev_to_file(gm.dev_id, gm.stream, mc.v_cache, mkv_bytes, fp, stage, done, total_bytes, last_rep, io_err, cuda_err) ||
+                   !nc_dev_to_file(gm.dev_id, gm.stream, mc.idx_k_cache, midx_bytes, fp, stage, done, total_bytes, last_rep, io_err, cuda_err)) {
             return fail_write(cuda_err ? "io" : nc_write_err_kind(dst_path, total_bytes - done), io_err);
         }
     }
@@ -598,9 +699,15 @@ NcEngine::SessionResult NcEngine::restore_session(const std::string& path) {
     for (int d = 0; d < cfg_.num_dsa_layers; ++d) {
         auto& g = impl_->gpus[(size_t)dsa_gpu[(size_t)d]];
         auto& dc = impl_->dsa_caches[(size_t)d];
-        if (!nc_file_to_dev(g.dev_id, g.stream, fp, dc.k_cache, kv_bytes, stage, done, file_size, last_rep, io_err) ||
-            !nc_file_to_dev(g.dev_id, g.stream, fp, dc.v_cache, kv_bytes, stage, done, file_size, last_rep, io_err) ||
-            !nc_file_to_dev(g.dev_id, g.stream, fp, dc.idx_k_cache, idx_bytes, stage, done, file_size, last_rep, io_err)) {
+        const bool disk_kv = (dc.disk_layer_id >= 0 && impl_->kv_disk && impl_->kv_disk->is_open());
+        if (disk_kv) {
+            if (!nc_file_to_kv_disk(*impl_->kv_disk, g.dev_id, g.stream, dc, (int)hdr.ntok, kv_row_b, fp, done, file_size, last_rep, io_err) ||
+                !nc_file_to_dev(g.dev_id, g.stream, fp, dc.idx_k_cache, idx_bytes, stage, done, file_size, last_rep, io_err)) {
+                return abort_dirty("io", io_err);
+            }
+        } else if (!nc_file_to_dev(g.dev_id, g.stream, fp, dc.k_cache, kv_bytes, stage, done, file_size, last_rep, io_err) ||
+                   !nc_file_to_dev(g.dev_id, g.stream, fp, dc.v_cache, kv_bytes, stage, done, file_size, last_rep, io_err) ||
+                   !nc_file_to_dev(g.dev_id, g.stream, fp, dc.idx_k_cache, idx_bytes, stage, done, file_size, last_rep, io_err)) {
             return abort_dirty("io", io_err);
         }
     }
@@ -611,9 +718,15 @@ NcEngine::SessionResult NcEngine::restore_session(const std::string& path) {
             auto& mc = impl_->mtp.cache;
             const size_t mkv_bytes = (size_t)hdr.mtp_pos * kv_row_b;
             const size_t midx_bytes = (size_t)hdr.mtp_pos * idx_row_b;
-            if (!nc_file_to_dev(gm.dev_id, gm.stream, fp, mc.k_cache, mkv_bytes, stage, done, file_size, last_rep, io_err) ||
-                !nc_file_to_dev(gm.dev_id, gm.stream, fp, mc.v_cache, mkv_bytes, stage, done, file_size, last_rep, io_err) ||
-                !nc_file_to_dev(gm.dev_id, gm.stream, fp, mc.idx_k_cache, midx_bytes, stage, done, file_size, last_rep, io_err)) {
+            const bool disk_kv = (mc.disk_layer_id >= 0 && impl_->kv_disk && impl_->kv_disk->is_open());
+            if (disk_kv) {
+                if (!nc_file_to_kv_disk(*impl_->kv_disk, gm.dev_id, gm.stream, mc, (int)hdr.mtp_pos, kv_row_b, fp, done, file_size, last_rep, io_err) ||
+                    !nc_file_to_dev(gm.dev_id, gm.stream, fp, mc.idx_k_cache, midx_bytes, stage, done, file_size, last_rep, io_err)) {
+                    return abort_dirty("io", io_err);
+                }
+            } else if (!nc_file_to_dev(gm.dev_id, gm.stream, fp, mc.k_cache, mkv_bytes, stage, done, file_size, last_rep, io_err) ||
+                       !nc_file_to_dev(gm.dev_id, gm.stream, fp, mc.v_cache, mkv_bytes, stage, done, file_size, last_rep, io_err) ||
+                       !nc_file_to_dev(gm.dev_id, gm.stream, fp, mc.idx_k_cache, midx_bytes, stage, done, file_size, last_rep, io_err)) {
                 return abort_dirty("io", io_err);
             }
         } else {

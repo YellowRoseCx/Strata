@@ -109,6 +109,7 @@ void print_usage() {
         "  --system TEXT          Optional system prompt for --chat\n"
         "  --reasoning EFFORT     low | high | max | none (default: low)\n"
         "  --prompt TEXT          Raw text prompt (BOS + BPE, no chat tags)\n"
+        "  --prompt-file PATH     Read raw text prompt from file (BOS + BPE, no chat tags)\n"
         "  --ids CSV              Comma-separated token IDs\n"
         "  --gen N                Max tokens to generate (default: 128)\n"
         "  --gpus N               Number of GPUs (1 or 2, default: 1)\n"
@@ -124,7 +125,9 @@ void print_usage() {
         "  --vram-reserve-gb F    VRAM headroom per GPU in GiB (default: 0.375)\n"
         "  --elastic 0|1          Enable CUDA VMM elastic KV <-> experts VRAM borrowing (default: 0)\n"
         "  --kv-init N            Initial mapped KV tokens when --elastic 1 (default: 4096)\n"
-        "  --kv bf16|q8_0|q4_0    DSA K/V cache quantization format (default: bf16)\n"
+        "  --kv bf16|fp16|q8_0|q4_0  DSA K/V cache format (default: bf16; int8 alias for q8_0)\n"
+        "  --kv-disk-dir PATH     Opt-in io_uring+O_DIRECT sparse K/V disk directory (zero swap, auto-unlinked)\n"
+        "  --kv-gpu-tokens N      Recent K/V tokens kept in VRAM ring when --kv-disk-dir is set (default: 32768)\n"
         "  --promote N            Dynamic LRU expert promotion threshold in decode (default: 3, 0 = off)\n"
         "  --expert-profile P     Hot-expert preload profile: auto | off | PATH (default: auto)\n"
         "  --overlap 0|1          Shortcut MoE CPU/GPU overlap (default: 1)\n"
@@ -784,7 +787,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
 
 int main(int argc, char** argv) {
     NcEngineOpts opts;
-    std::string chat_msg, system_msg, prompt_txt, ids_csv, image_path;
+    std::string chat_msg, system_msg, prompt_txt, prompt_file, ids_csv, image_path;
     std::string reasoning_effort = "low";
     std::string pp_csv = "512,2048";
     int gen_n = 128;
@@ -819,6 +822,7 @@ int main(int argc, char** argv) {
         else if (a == "--system") system_msg = nx();
         else if (a == "--reasoning") reasoning_effort = nx();
         else if (a == "--prompt") prompt_txt = nx();
+        else if (a == "--prompt-file") prompt_file = nx();
         else if (a == "--ids") ids_csv = nx();
         else if (a == "--gen") gen_n = std::atoi(nx().c_str());
         else if (a == "--gpus") num_gpus_flag = std::atoi(nx().c_str());
@@ -836,14 +840,17 @@ int main(int argc, char** argv) {
             opts.elastic = (v == "1" || v == "on" || v == "true");
         }
         else if (a == "--kv-init") opts.kv_init_tokens = std::max(256, std::atoi(nx().c_str()));
+        else if (a == "--kv-disk-dir") opts.kv_disk_dir = nx();
+        else if (a == "--kv-gpu-tokens") opts.kv_gpu_tokens = std::max(0, std::atoi(nx().c_str()));
         else if (a == "--kv") {
             std::string v = nx();
             for (char& ch : v) ch = (char)std::tolower((unsigned char)ch);
-            if (v == "bf16" || v == "f16" || v == "fp16") opts.kv_type = strata::nemochonk::NcKvType::BF16;
-            else if (v == "q8_0" || v == "q8") opts.kv_type = strata::nemochonk::NcKvType::Q8_0;
+            if (v == "bf16") opts.kv_type = strata::nemochonk::NcKvType::BF16;
+            else if (v == "fp16" || v == "f16") opts.kv_type = strata::nemochonk::NcKvType::F16;
+            else if (v == "q8_0" || v == "q8" || v == "int8") opts.kv_type = strata::nemochonk::NcKvType::Q8_0;
             else if (v == "q4_0" || v == "q4") opts.kv_type = strata::nemochonk::NcKvType::Q4_0;
             else {
-                std::fprintf(stderr, "Unknown --kv format '%s' (expected bf16, q8_0, or q4_0)\n", v.c_str());
+                std::fprintf(stderr, "Unknown --kv format '%s' (expected bf16, fp16, q8_0, or q4_0)\n", v.c_str());
                 return 2;
             }
         }
@@ -1058,6 +1065,14 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "[nc] Elastic VMM: borrowed=%llu chunks, returned=%llu chunks\n",
                      (unsigned long long)st.elastic_borrows, (unsigned long long)st.elastic_returns);
     }
+    if (st.kv_gpu_hits > 0 || st.kv_disk_misses > 0 || st.kv_disk_pages_read > 0 || st.kv_disk_pages_written > 0) {
+        const uint64_t kv_tot = st.kv_gpu_hits + st.kv_disk_misses;
+        const double kv_hit_pct = kv_tot > 0 ? (100.0 * (double)st.kv_gpu_hits / (double)kv_tot) : 100.0;
+        std::fprintf(stderr, "[nc] KV disk (tg): gpu_hits=%.1f%% (%llu/%llu) | disk_read=%llu pages (%.2f ms) | disk_write=%llu pages (%.2f ms)\n",
+                     kv_hit_pct, (unsigned long long)st.kv_gpu_hits, (unsigned long long)kv_tot,
+                     (unsigned long long)st.kv_disk_pages_read, st.kv_disk_read_ms,
+                     (unsigned long long)st.kv_disk_pages_written, st.kv_disk_write_ms);
+    }
                 std::fflush(stdout);
             }
         }
@@ -1070,6 +1085,16 @@ int main(int argc, char** argv) {
         prompt_ids = parse_csv_ints(ids_csv);
     } else if (!chat_msg.empty()) {
         prompt_ids = tok.encode_chat_v15(chat_msg, system_msg, reasoning_effort);
+    } else if (!prompt_file.empty()) {
+        std::ifstream pfs(prompt_file, std::ios::binary);
+        if (!pfs) {
+            std::fprintf(stderr, "ERROR: cannot open --prompt-file '%s'\n", prompt_file.c_str());
+            return 2;
+        }
+        std::string ftxt((std::istreambuf_iterator<char>(pfs)), std::istreambuf_iterator<char>());
+        prompt_ids.push_back(TekkenTokenizer::ID_BOS);
+        auto e = tok.encode_plain(ftxt);
+        prompt_ids.insert(prompt_ids.end(), e.begin(), e.end());
     } else if (!prompt_txt.empty()) {
         prompt_ids.push_back(TekkenTokenizer::ID_BOS);
         auto e = tok.encode_plain(prompt_txt);
@@ -1218,6 +1243,19 @@ int main(int argc, char** argv) {
     if (st.elastic_borrows > 0 || st.elastic_returns > 0) {
         std::fprintf(stderr, "[nc] Elastic VMM: borrowed=%llu chunks, returned=%llu chunks\n",
                      (unsigned long long)st.elastic_borrows, (unsigned long long)st.elastic_returns);
+    }
+    if (st.kv_gpu_hits > 0 || st.kv_disk_misses > 0 || st.kv_disk_pages_read > 0 || st.kv_disk_pages_written > 0) {
+        const uint64_t kv_tot = st.kv_gpu_hits + st.kv_disk_misses;
+        const double kv_hit_pct = kv_tot > 0 ? (100.0 * (double)st.kv_gpu_hits / (double)kv_tot) : 100.0;
+        std::fprintf(stderr, "[nc] KV disk (tg): gpu_hits=%.1f%% (%llu/%llu) | disk_read=%llu pages (%.2f ms) | disk_write=%llu pages (%.2f ms)\n",
+                     kv_hit_pct, (unsigned long long)st.kv_gpu_hits, (unsigned long long)kv_tot,
+                     (unsigned long long)st.kv_disk_pages_read, st.kv_disk_read_ms,
+                     (unsigned long long)st.kv_disk_pages_written, st.kv_disk_write_ms);
+    }
+    if (const char* pids_env = std::getenv("STRATA_NC_PRINT_GEN_IDS"); pids_env && std::atoi(pids_env) != 0) {
+        std::fprintf(stderr, "[nc] GEN_IDS:");
+        for (int id : gen_ids) std::fprintf(stderr, " %d", id);
+        std::fprintf(stderr, "\n");
     }
     return 0;
 }
