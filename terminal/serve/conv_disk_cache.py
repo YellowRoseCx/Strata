@@ -351,19 +351,23 @@ class ConvDiskCache:
             return False
 
         size = int(r.get("bytes") or 0) or (os.path.getsize(path) if os.path.exists(path) else 0)
+        saved_n = int(r.get("tokens") or 0)
+        # Keep the exact token count reported by the engine for text-only sessions so unfed EOS tokens are never claimed;
+        # for image sessions (where engines like Hy-4 expand 1 placeholder into many image tokens), keep `live` unexpanded.
+        saved_toks = list(live[:saved_n]) if (not img_keys and 0 < saved_n < len(live)) else list(live)
         now = time.time()
         for e in list(self.entries):         # remove superseded older snapshots (and any stale record for `path`)
             if e["path"] == path:
                 self.entries.remove(e)
             elif (e["img_keys"] == img_keys[:len(e["img_keys"])]
-                  and len(e["tokens"]) <= len(live)
-                  and _lcp(e["tokens"], live) == len(e["tokens"])):
+                  and len(e["tokens"]) <= len(saved_toks)
+                  and _lcp(e["tokens"], saved_toks) == len(e["tokens"])):
                 self._drop(e)
 
-        self.entries.append({"path": path, "tokens": list(live), "img_keys": img_keys,
+        self.entries.append({"path": path, "tokens": saved_toks, "img_keys": img_keys,
                              "bytes": size, "used": now})
         self.live_saved = True
-        _say(f"saved {len(live)} tokens ({size / 1048576:.0f} MiB, {time.perf_counter() - t0:.2f} s)")
+        _say(f"saved {len(saved_toks)} tokens ({size / 1048576:.0f} MiB, {time.perf_counter() - t0:.2f} s)")
         self._trim()
         return True
 
@@ -392,6 +396,11 @@ class ConvDiskCache:
                 self.live.extend(toks)
                 self.live_saved = False
 
+    def invalidate_live(self) -> None:
+        """Clear tracked live session when the engine dropped its KV state (e.g., nonfinite logits or prefill cancel)."""
+        with self.lock:
+            self.live, self.live_img_keys, self.live_saved = None, (), False
+
     def _pick_best_entry(self, ids: list, img_keys: tuple) -> tuple[dict | None, int]:
         """Pick the entry with the longest common prefix; on equal LCP, prefer the smallest file
         (uses less RAM on restore, reads faster, and is more likely to keep early checkpoints)."""
@@ -410,8 +419,9 @@ class ConvDiskCache:
     def _before(self, svc, ids, img_keys: tuple) -> None:
         self._sync_engine(svc)
         live = self.live
-        lcp_live = _lcp(ids, live) if live else 0
-        if live and lcp_live >= SAME_CONV * len(live) and self.live_img_keys == img_keys[:len(self.live_img_keys)]:
+        img_match_live = (not self.live_img_keys) or (self.live_img_keys == img_keys[:len(self.live_img_keys)])
+        lcp_live = _lcp(ids, live) if (live and img_match_live) else 0
+        if live and img_match_live and lcp_live >= SAME_CONV * len(live):
             return                                   # the live conversation goes on
 
         ram_best = max((_lcp(ids, r) for r in self.ram), default=0)

@@ -6240,6 +6240,8 @@ class Service:
                 return data
             written = kind_mod.write_images(
                 images, lambda s: fetched[s] if s in fetched else Vision.load(s), picture, cancel)
+            # Content hashes (<sha256[:24]>-<nonce>-<idx>) so conv_disk_cache matches image conversations across engines.
+            self.embeddings.keys = [Path(p).stem.split("-", 1)[0][:24] for p in written]
             if self.inkling:
                 self.embeddings.inkling = written
                 # #7043: where the reader is the CPU, the engine says nothing while it reads a picture: this request may stay silent for as long as the
@@ -7281,6 +7283,11 @@ class Service:
                             if os.environ.get("STRATA_DEBUG") and raw_ids:
                                 print(f"[strata] raw: {self.tok.decode(raw_ids)!r}", flush=True)
                                 print(f"[strata] raw ids: {list(raw_ids)}", flush=True)
+                        if not par and getattr(self, "conv_disk", None) is not None:
+                            if finish == "nonfinite" or (cancel.is_set() and n == 0):
+                                self.conv_disk.invalidate_live()
+                            elif raw_ids and finish in ("stop", "length"):
+                                self.conv_disk.after(raw_ids)
                         st["busy"] = False
                         st.pop("tail", None)                     # #212: the answer's end is not kept once it is done
                         st.pop("tool", None)
