@@ -106,10 +106,10 @@ __global__ void k_mmproj_deq_q8_0_to_f16(const uint8_t* __restrict__ src,
 
 __global__ void k_mmproj_bf16_to_f16(const __nv_bfloat16* __restrict__ src,
                                      __half* __restrict__ dst,
-                                     int64_t n_elems) {
+                                     int64_t n_elems, float scale) {
     const int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= n_elems) return;
-    const float v = fminf(fmaxf(__bfloat162float(src[idx]), -65504.0f), 65504.0f);
+    const float v = fminf(fmaxf(__bfloat162float(src[idx]) * scale, -65504.0f), 65504.0f);
     dst[idx] = __float2half(v);
 }
 
@@ -230,6 +230,11 @@ __global__ void k_mmproj_untranspose_f32_to_bf16(const float* __restrict__ oh,
 __global__ void k_mmproj_add_bf16_to_f32(float* __restrict__ x, const __nv_bfloat16* __restrict__ delta, int64_t n) {
     const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) x[i] += __bfloat162float(delta[i]);
+}
+
+__global__ void k_mmproj_add_f32_to_f32(float* __restrict__ x, const float* __restrict__ delta, int64_t n) {
+    const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) x[i] += delta[i];
 }
 
 __global__ void k_mmproj_silu_mul_bf16(const __nv_bfloat16* __restrict__ gate,
@@ -611,7 +616,7 @@ public:
             k_mmproj_rmsnorm_f32_inplace<<<N, 256>>>(d_x, d_ln, N, H, cfg_.norm_eps);
 
             auto gpu_linear_dev = [&](const std::string& tname, const __nv_bfloat16* d_in, int rows, int in_d, int out_d,
-                                      __nv_bfloat16* d_out) -> bool {
+                                      __nv_bfloat16* d_out, float in_scale = 1.0f, float* d_out_f32 = nullptr) -> bool {
                 const size_t w_elems = (size_t)out_d * (size_t)in_d;
                 const GgufTensorInfo* ti = gguf_.find(tname);
                 if (!ti) { err = "missing GGUF tensor: " + tname; return false; }
@@ -654,24 +659,43 @@ public:
                 if (use_fp16_gemm) {
                     const int64_t in_elems  = (int64_t)rows * in_d;
                     const int64_t out_elems = (int64_t)rows * out_d;
-                    k_mmproj_bf16_to_f16<<<(unsigned int)((in_elems + 255) / 256), 256>>>(d_in, d_in_f16, in_elems);
-                    st = cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
-                                      out_d, rows, in_d, &alpha,
-                                      d_w, CUDA_R_16F, in_d,
-                                      d_in_f16, CUDA_R_16F, in_d, &beta,
-                                      d_out, CUDA_R_16F, out_d,
-                                      CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-                    if (st == CUBLAS_STATUS_SUCCESS) {
-                        k_mmproj_f16_to_bf16_inplace<<<(unsigned int)((out_elems + 255) / 256), 256>>>(
-                            reinterpret_cast<uint16_t*>(d_out), out_elems);
+                    alpha = 1.0f / in_scale;
+                    k_mmproj_bf16_to_f16<<<(unsigned int)((in_elems + 255) / 256), 256>>>(d_in, d_in_f16, in_elems, in_scale);
+                    if (d_out_f32 != nullptr) {
+                        st = cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                                          out_d, rows, in_d, &alpha,
+                                          d_w, CUDA_R_16F, in_d,
+                                          d_in_f16, CUDA_R_16F, in_d, &beta,
+                                          d_out_f32, CUDA_R_32F, out_d,
+                                          CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                    } else {
+                        st = cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                                          out_d, rows, in_d, &alpha,
+                                          d_w, CUDA_R_16F, in_d,
+                                          d_in_f16, CUDA_R_16F, in_d, &beta,
+                                          d_out, CUDA_R_16F, out_d,
+                                          CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                        if (st == CUBLAS_STATUS_SUCCESS) {
+                            k_mmproj_f16_to_bf16_inplace<<<(unsigned int)((out_elems + 255) / 256), 256>>>(
+                                reinterpret_cast<uint16_t*>(d_out), out_elems);
+                        }
                     }
                 } else {
-                    st = cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
-                                      out_d, rows, in_d, &alpha,
-                                      d_w, CUDA_R_16BF, in_d,
-                                      d_in, CUDA_R_16BF, in_d, &beta,
-                                      d_out, CUDA_R_16BF, out_d,
-                                      CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                    if (d_out_f32 != nullptr) {
+                        st = cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                                          out_d, rows, in_d, &alpha,
+                                          d_w, CUDA_R_16BF, in_d,
+                                          d_in, CUDA_R_16BF, in_d, &beta,
+                                          d_out_f32, CUDA_R_32F, out_d,
+                                          CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                    } else {
+                        st = cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                                          out_d, rows, in_d, &alpha,
+                                          d_w, CUDA_R_16BF, in_d,
+                                          d_in, CUDA_R_16BF, in_d, &beta,
+                                          d_out, CUDA_R_16BF, out_d,
+                                          CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                    }
                 }
                 if (st != CUBLAS_STATUS_SUCCESS) { err = "mmproj cublasGemmEx failed on " + tname; return false; }
                 return true;
@@ -743,9 +767,11 @@ public:
                      gpu_linear_dev(bp + ".ffn_up.weight",   d_hnorm, N, H, F, d_up);
                 if (!ok) break;
                 k_mmproj_silu_mul_bf16<<<blk_nf, 256>>>(d_gate, d_up, d_hnorm, (int64_t)N * F);
-                ok = gpu_linear_dev(bp + ".ffn_down.weight", d_hnorm, N, F, H, d_gate);
+                // Pixtral late ViT layers can have SiLU(gate)*up > 65504 (FP16 max); scale input by 1/64 and accumulate into FP32!
+                float* d_down_f32 = reinterpret_cast<float*>(d_big1);
+                ok = gpu_linear_dev(bp + ".ffn_down.weight", d_hnorm, N, F, H, nullptr, 1.0f / 64.0f, d_down_f32);
                 if (!ok) break;
-                k_mmproj_add_bf16_to_f32<<<blk_nh, 256>>>(d_x, d_gate, (int64_t)N * H);
+                k_mmproj_add_f32_to_f32<<<blk_nh, 256>>>(d_x, d_down_f32, (int64_t)N * H);
             }
 
             if (ok) {
