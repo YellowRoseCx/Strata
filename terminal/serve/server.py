@@ -365,6 +365,7 @@ from serve import expert_heat  # noqa: E402
 from serve import commit_limit  # noqa: E402
 from serve import oomd_pacer  # noqa: E402
 from serve import lastrun  # noqa: E402
+from serve import conv_disk_cache  # noqa: E402
 from serve import hy4_kind  # noqa: E402
 from serve import hy4_dialect  # noqa: E402
 from serve import inkling_kind  # noqa: E402
@@ -4179,6 +4180,10 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     if qwen4_kind.is_qwen4(cfg):                            # #8413: a Windows PC keeps RAM free from the parked conversations too (the GGUF build's engine; any other start is as it was)
         engine_exe = exe or cfg.get("exe")
         args = qwen4_kind.ram_floor_args(cfg, args, takes_flag=(lambda flag: engine_has_text(engine_exe, flag.encode())) if engine_exe else None)
+    # The config's `conversation_disk_cache` folder doubles as the engine's own SSD conversation tier: the engine
+    # spills the conversations its RAM cache evicts into it and reads them back itself, no round trip through here.
+    args = conv_disk_cache.spill_args(cfg, args, binary or (engine_binary(exe, cfg) if exe else None),
+                                      has_text=engine_has_text)
     args = conversation_cache_budget_args(args, exe or cfg.get("exe"), announce)
     return draft_costs_args(cfg, learned_profile_args(cfg, args), exe or cfg.get("exe"))
 
@@ -6794,6 +6799,12 @@ class Service:
                     # loaded engine has nothing to start, so it does not wait for the fifo at all
                     if not par:
                         self.ensure_loaded()
+                        if getattr(self, "conv_disk", None) is not None:
+                            try:
+                                self.conv_disk.before(self, ids, img_keys=img_keys or None)
+                            except Exception as e:  # noqa: BLE001 - the disk layer never fails a request
+                                print(f"[strata] conversation disk cache: {e}", flush=True)
+                                self.ensure_loaded()
                     elif not (self.loaded() and not self._vision_down()):
                         with self._inference_fifo(deadline, cancel):
                             self.ensure_loaded()
@@ -10613,6 +10624,11 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             raise SystemExit(f"[strata] {e}")
         print(f"[strata] slot save/restore on: {svc.slot_save_path} (session files are kept until deleted: "
               "about 1.2 GB per 63K-token conversation; restore only files this server wrote)", flush=True)
+    try:
+        from serve import conv_disk_cache
+        svc.conv_disk = conv_disk_cache.from_config(cfg, a.config)
+    except (OSError, ValueError, TypeError) as e:
+        raise SystemExit(f"[strata] conversation_disk_cache: {e}")
     mode = str(cfg.get("anthropic_thinking") or "model")   # #278: "on_request" = only when the request asks
     if mode not in ("model", "on_request"):
         raise SystemExit(f"[strata] config anthropic_thinking must be \"model\" or \"on_request\", not {mode!r}")
@@ -10799,6 +10815,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         finally:
             if ready_path is not None:
                 ready_file.remove_if_owned(ready_path, svc.instance_id)
+            if getattr(svc, "conv_disk", None) is not None:
+                svc.conv_disk.cleanup()                 # the spilled conversation files go with the server
             finished.set()
         if interrupted:
             print("[strata] stopped", flush=True)
