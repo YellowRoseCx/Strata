@@ -52,6 +52,8 @@ _RAM_MIB_ARG = "--conversation-cache-mib"
 _CKPT_EVERY_ARG = "--prompt-cache-every"
 _CKPT_SPREAD_ARG = "--prompt-cache-spread"
 _CKPT_ROOT_ARG = "--prompt-cache-root"
+_KV_DISK_DIR_ARG = "--kv-disk-dir"
+_KV_GPU_TOKS_ARG = "--kv-gpu-tokens"
 
 
 def _lcp(a, b) -> int:
@@ -167,6 +169,21 @@ def spill_args(cfg: dict, args: list[str], binary: str | None, *, config_path: s
             if v >= 0:
                 out += [_CKPT_ROOT_ARG, str(v)]
         except (TypeError, ValueError):
+            pass
+
+    # Optional opt-in sparse KV disk tier (e.g. NemoChonk io_uring + O_DIRECT + 256 MiB RAM page cache)
+    kv_disk_cfg = raw.get("kv_disk_dir") or (str(parsed[0].parent / "kv_disk") if raw.get("kv_disk") else None)
+    if kv_disk_cfg and _KV_DISK_DIR_ARG not in out and has_text(binary, _KV_DISK_DIR_ARG.encode()) is True:
+        kv_dir = Path(os.path.expanduser(str(kv_disk_cfg)))
+        try:
+            kv_dir.mkdir(parents=True, exist_ok=True)
+            out += [_KV_DISK_DIR_ARG, str(kv_dir)]
+            kv_gpu = raw.get("kv_gpu_tokens")
+            if kv_gpu is not None and _KV_GPU_TOKS_ARG not in out and has_text(binary, _KV_GPU_TOKS_ARG.encode()) is True:
+                v = int(kv_gpu)
+                if v >= 0:
+                    out += [_KV_GPU_TOKS_ARG, str(v)]
+        except (OSError, TypeError, ValueError):
             pass
 
     # Determine whether RAM cache was disabled; native C++ spill tier only runs when the RAM cache is active
@@ -377,10 +394,15 @@ class ConvDiskCache:
         for e in list(self.entries):         # remove superseded older snapshots (and any stale record for `path`)
             if e["path"] == path:
                 self.entries.remove(e)
-            elif (e["img_keys"] == img_keys[:len(e["img_keys"])]
-                  and len(e["tokens"]) <= len(saved_toks)
-                  and _lcp(e["tokens"], saved_toks) == len(e["tokens"])):
-                self._drop(e)
+            elif e["img_keys"] == img_keys[:len(e["img_keys"])] and len(e["tokens"]) <= len(saved_toks):
+                old_n = len(e["tokens"])
+                lcp = _lcp(e["tokens"], saved_toks)
+                # Drop exact prefix ancestors AND prior turns of the same conversation whose trailing [THINK]
+                # block was stripped (matching >= SAME_CONV of the old turn within a 4096-token thinking tail).
+                if lcp == old_n or (
+                    len(saved_toks) > old_n and lcp >= SAME_CONV * old_n and (old_n - lcp) <= 4096
+                ):
+                    self._drop(e)
 
         self.entries.append({"path": path, "tokens": saved_toks, "img_keys": img_keys,
                              "bytes": size, "used": now})
@@ -414,6 +436,17 @@ class ConvDiskCache:
                 self.live.extend(toks)
                 self.live_saved = False
 
+    def partial(self, n_tokens: int) -> None:
+        """Retain a cleanly stopped mid-prefill session truncated to the exact token count the engine holds,
+        so an immediate retry continues in-place or a session switch saves the partial progress to disk."""
+        with self.lock:
+            if self.live is not None and not self.live_img_keys and 0 < n_tokens <= len(self.live):
+                self.live = self.live[:n_tokens]
+                self.live_saved = False
+                _say(f"kept partial prefill ({n_tokens:,} tokens)")
+            else:
+                self.live, self.live_img_keys, self.live_saved = None, (), False
+
     def invalidate_live(self) -> None:
         """Clear tracked live session when the engine dropped its KV state (e.g., nonfinite logits or prefill cancel)."""
         with self.lock:
@@ -442,23 +475,27 @@ class ConvDiskCache:
         if live and img_match_live and lcp_live >= SAME_CONV * len(live):
             return                                   # the live conversation goes on
 
-        if live and len(live) >= self.min_tokens:
-            pct = 100.0 * lcp_live / max(1, len(live))
-            if not img_match_live:
-                _say(f"prefix diverged on images (live={len(self.live_img_keys)} img, new={len(img_keys)} img)")
-            else:
-                tok = getattr(svc, "tok", None)
-                ctx_before = _diff_snippet(tok, live, max(0, lcp_live - 8), window=min(8, lcp_live), max_chars=48) if lcp_live > 0 else "''"
-                old_snip = _diff_snippet(tok, live, lcp_live)
-                new_snip = _diff_snippet(tok, ids, lcp_live)
-                _say(f"prefix diverged at token {lcp_live:,} of {len(live):,} ({pct:.1f}% match, new={len(ids):,}) "
-                     f"after {ctx_before} | live={old_snip} -> new={new_snip}")
-
         ram_best = max((_lcp(ids, r) for r in self.ram), default=0)
         best, best_n = self._pick_best_entry(ids, img_keys)
         restore = (best is not None and best_n >= self.min_tokens
                    and best_n > max(ram_best, lcp_live) + min(RESTORE_MARGIN, self.min_tokens)
                    and Path(best["path"]).is_file())
+
+        if live and len(live) >= self.min_tokens:
+            if restore:
+                _say(f"switching session (live={len(live):,}, match={lcp_live:,} -> "
+                     f"disk={len(best['tokens']):,}, {best_n:,} reused)")
+            else:
+                pct = 100.0 * lcp_live / max(1, len(live))
+                if not img_match_live:
+                    _say(f"prefix diverged on images (live={len(self.live_img_keys)} img, new={len(img_keys)} img)")
+                else:
+                    tok = getattr(svc, "tok", None)
+                    ctx_before = _diff_snippet(tok, live, max(0, lcp_live - 8), window=min(8, lcp_live), max_chars=48) if lcp_live > 0 else "''"
+                    old_snip = _diff_snippet(tok, live, lcp_live)
+                    new_snip = _diff_snippet(tok, ids, lcp_live)
+                    _say(f"prefix diverged at token {lcp_live:,} of {len(live):,} ({pct:.1f}% match, new={len(ids):,}) "
+                         f"after {ctx_before} | live={old_snip} -> new={new_snip}")
 
         saved = False
         if live:

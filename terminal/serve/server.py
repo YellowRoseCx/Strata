@@ -3105,6 +3105,17 @@ class StrataEngine:
                                            f"within {allow:.0f} s") from None
                     if line is None or line.startswith("ERR"):
                         break
+                    if line.startswith("PP "):
+                        f = line.split()
+                        if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
+                            self.progress = (int(f[1]), int(f[2]))
+                            self.progress_ms = float(f[3]) if len(f) >= 4 else 0.0
+                            self.prefill_tok_s_mean = float(f[4]) if len(f) >= 5 else None
+                    elif line.startswith("RESUME "):
+                        try:
+                            self.reused = int(line.split()[1])
+                        except (IndexError, ValueError):
+                            pass
                     if line.startswith("STAT "):
                         self.stat = (nemochonk_kind if getattr(self, "nemochonk_engine", False) else ling32_kind).parse_stat(line)
                     if line.startswith("DONE"):
@@ -7284,8 +7295,22 @@ class Service:
                                 print(f"[strata] raw: {self.tok.decode(raw_ids)!r}", flush=True)
                                 print(f"[strata] raw ids: {list(raw_ids)}", flush=True)
                         if not par and getattr(self, "conv_disk", None) is not None:
-                            if finish == "nonfinite" or (cancel.is_set() and n == 0):
+                            if finish == "nonfinite":
                                 self.conv_disk.invalidate_live()
+                            elif cancel.is_set() and n == 0:
+                                prog = getattr(self.engine, "progress", None)
+                                eng_last = getattr(self.engine, "last", None) or {}
+                                reused_n = int(eng_last.get("reused") or getattr(self.engine, "reused", 0) or 0)
+                                if (getattr(self.engine, "nemochonk_engine", False) is True
+                                        and not img_keys
+                                        and eng_last.get("finish") == "cancel"
+                                        and isinstance(prog, tuple) and len(prog) == 2
+                                        and prog[1] == len(ids)
+                                        and prog[0] > reused_n
+                                        and prog[0] <= len(ids)):
+                                    self.conv_disk.partial(prog[0])
+                                else:
+                                    self.conv_disk.invalidate_live()
                             elif raw_ids and finish in ("stop", "length"):
                                 self.conv_disk.after(raw_ids)
                         st["busy"] = False
