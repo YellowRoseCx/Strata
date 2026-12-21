@@ -340,7 +340,17 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
         args = out_args
         if pw_val and pw_val.isdigit() and int(pw_val) > 0 and "--cpu-threads" not in args:
             args += ["--cpu-threads", pw_val]
-    return memory_args(_pack_keys(args, cfg, [str(a) for a in mine]), cfg, [str(a) for a in mine])
+    out = memory_args(_pack_keys(args, cfg, [str(a) for a in mine]), cfg, [str(a) for a in mine])
+    if exe:
+        try:
+            from serve import conv_disk_cache
+            from serve.server_parts.core import binary_has_text
+            raw_cdc = conv_disk_cache._raw_cfg(cfg)
+            if raw_cdc is not None:
+                out = conv_disk_cache.spill_args(cfg, out, str(exe), has_text=binary_has_text)
+        except Exception:  # noqa: BLE001 - optional checkpoint flag forwarding never blocks startup
+            pass
+    return out
 
 
 def ready_window(cfg: dict | None) -> float | None:

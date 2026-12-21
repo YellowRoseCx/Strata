@@ -79,6 +79,24 @@ def _session_hash(tokens: list, img_keys: tuple) -> str:
     return h.hexdigest()[:20]
 
 
+def _diff_snippet(tok, ids, pos: int, window: int = 16, max_chars: int = 80) -> str:
+    """Decode a short single-line snippet starting at `pos` for prefix-divergence diagnostics."""
+    chunk = list(ids[pos:pos + window])
+    if not chunk:
+        return "<EOF>"
+    if tok is not None and hasattr(tok, "decode"):
+        try:
+            text = tok.decode(chunk)
+            if isinstance(text, str):
+                text = text.replace("\r", "\\r").replace("\n", "\\n")
+                if len(text) > max_chars:
+                    text = text[:max_chars] + "..."
+                return repr(text)
+        except Exception:  # noqa: BLE001 - diagnostic helper must never fail a request
+            pass
+    return repr(chunk[:8])
+
+
 def _say(text: str) -> None:
     print(f"[strata] conversation disk cache: {text}", flush=True)
 
@@ -423,6 +441,18 @@ class ConvDiskCache:
         lcp_live = _lcp(ids, live) if (live and img_match_live) else 0
         if live and img_match_live and lcp_live >= SAME_CONV * len(live):
             return                                   # the live conversation goes on
+
+        if live and len(live) >= self.min_tokens:
+            pct = 100.0 * lcp_live / max(1, len(live))
+            if not img_match_live:
+                _say(f"prefix diverged on images (live={len(self.live_img_keys)} img, new={len(img_keys)} img)")
+            else:
+                tok = getattr(svc, "tok", None)
+                ctx_before = _diff_snippet(tok, live, max(0, lcp_live - 8), window=min(8, lcp_live), max_chars=48) if lcp_live > 0 else "''"
+                old_snip = _diff_snippet(tok, live, lcp_live)
+                new_snip = _diff_snippet(tok, ids, lcp_live)
+                _say(f"prefix diverged at token {lcp_live:,} of {len(live):,} ({pct:.1f}% match, new={len(ids):,}) "
+                     f"after {ctx_before} | live={old_snip} -> new={new_snip}")
 
         ram_best = max((_lcp(ids, r) for r in self.ram), default=0)
         best, best_n = self._pick_best_entry(ids, img_keys)
