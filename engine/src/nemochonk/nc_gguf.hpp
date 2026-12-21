@@ -507,7 +507,16 @@ public:
     NcGgufDir(const NcGgufDir&) = delete;
     NcGgufDir& operator=(const NcGgufDir&) = delete;
 
+    void drop_page_cache() const {
+#if defined(__linux__)
+        for (int fd : fds_) {
+            if (fd >= 0) (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+        }
+#endif
+    }
+
     void close() {
+        drop_page_cache();
 #ifndef _WIN32
         for (int fd : fds_) {
             if (fd >= 0) ::close(fd);
@@ -736,6 +745,11 @@ private:
             }
             done += (size_t)r;
         }
+#if defined(__linux__)
+        if (nbytes >= (1u << 20)) {
+            (void)posix_fadvise(fd, (off_t)offset, (off_t)nbytes, POSIX_FADV_DONTNEED);
+        }
+#endif
         return true;
 #else
         std::ifstream ifs(shard_paths_[(size_t)shard_idx], std::ios::binary);

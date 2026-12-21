@@ -4768,6 +4768,9 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             return false;
         }
     }
+    // Evict read-once GGUF file pages from Linux OS page cache so they do not compete with pinned host_arena RAM.
+    if (impl_->is_gguf) impl_->gguf.drop_page_cache();
+    if (impl_->has_mtp_gguf) impl_->mtp_gguf.drop_page_cache();
     reset_state();
 
     double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
