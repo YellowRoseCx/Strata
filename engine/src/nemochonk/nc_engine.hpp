@@ -49,6 +49,9 @@ struct NcEngineOpts {
     NcKvType kv_type = NcKvType::BF16;  // --kv: DSA K/V cache format (bf16 | fp16 | q8_0 | q4_0)
     std::string kv_disk_dir;            // --kv-disk-dir PATH: opt-in io_uring+O_DIRECT sparse K/V disk store
     int kv_gpu_tokens = -1;             // --kv-gpu-tokens N: recent GPU K/V window when kv_disk_dir set (-1 = auto 32768)
+    int prompt_cache_every = 4096;      // --prompt-cache-every N: periodic GDP checkpoint interval during prefill (0 = off)
+    bool prompt_cache_spread = true;    // --prompt-cache-spread: keep pinned root + evenly spread checkpoints across context
+    int prompt_cache_root = 0;          // --prompt-cache-root N: optional explicit pinned root checkpoint token position
     std::string mmproj_path;            // --mmproj PATH: optional GGUF Pixtral vision projector
     std::string dump_taps_dir;          // optional directory to dump FP32 layer taps for parity checks
     bool quiet = false;
@@ -304,8 +307,12 @@ public:
     // Reset sequence state (KV caches, indexer K caches, GDP conv+ssm states, pos=0)
     void reset_state();
 
-    // Snapshot current KV+GDP state at cur_pos() into the prefix checkpoint ring (up to 4).
-    bool save_prefix_checkpoint();
+    // Snapshot current KV+GDP state at cur_pos() into the prefix checkpoint pool (up to 16, spread-retained).
+    // `pinned = true` marks a system/tools root checkpoint so spread eviction never drops it.
+    bool save_prefix_checkpoint(bool pinned = false);
+
+    // Current saved checkpoint positions (sorted ascending, for diagnostics/logging).
+    std::vector<int> checkpoint_positions() const;
 
     // Reuse the longest matching KV+GDP prefix for `token_ids[0..prompt_len)` (always leaving >= 1
     // token to evaluate for logits). Restores GDP state from a checkpoint if needed, or resets to 0.
@@ -316,6 +323,7 @@ public:
     struct SessionResult {
         bool ok = false;
         int tokens = 0;
+        int n_ckpts = 0;
         uint64_t bytes = 0;
         double ms = 0.0;
         std::string err_kind;  // "invalid" | "storage" | "memory" | "io"
@@ -397,16 +405,94 @@ private:
 };
 
 
-// Find the deepest turn boundary (EOS or [/INST]) strictly between `reused` and `prompt_len - 1`
-// so multi-turn chats reuse the KV+GDP prefix when trailing tokens follow [/INST] (e.g. [THINK][/THINK]
-// for reasoning_effort=none) or when history omits previous [THINK]...[/THINK] blocks.
-inline int nc_prefix_split_pos(const int* ids, int prompt_len, int reused, int id_eos, int id_inst_end) {
+// Find the deepest turn boundary (</s>, [/INST], or [/TOOL_RESULTS]) strictly between `reused` and `prompt_len - 1`
+// so multi-turn chats & agentic tool loops reuse the KV+GDP prefix when trailing tokens follow the last turn
+// (e.g. [THINK][/THINK] for reasoning_effort=none) or when history omits previous [THINK]...[/THINK] blocks.
+inline int nc_prefix_split_pos(const int* ids, int prompt_len, int reused, int id_eos, int id_inst_end,
+                               int id_tool_results_end = -1) {
     if (!ids || prompt_len < 3) return 0;
     for (int i = prompt_len - 2; i > reused; --i) {
         const int tok = ids[i];
-        if (tok == id_inst_end || tok == id_eos) return i + 1;
+        if (tok == id_inst_end || tok == id_eos || (id_tool_results_end >= 0 && tok == id_tool_results_end)) {
+            return i + 1;
+        }
     }
     return 0;
+}
+
+struct NcPlannedCheckpoint {
+    int pos = 0;
+    bool pinned = false;
+};
+
+// Plan GDP prefix checkpoints across (reused, prompt_len - 1]:
+//  1. Pinned root(s) at [/SYSTEM_PROMPT] (skills/instructions) and [/MODEL_SETTINGS] (or [/AVAILABLE_TOOLS]),
+//     plus optional explicit `root_pos`.
+//  2. Periodic interior checkpoints every `every` tokens, snapping to the nearest Tekken v15 turn boundary
+//     (</s>, [/INST], [/TOOL_RESULTS]) within the trailing half-window when present.
+//  3. Deepest turn boundary right before the tail (`nc_prefix_split_pos`).
+inline std::vector<NcPlannedCheckpoint> nc_plan_prefix_checkpoints(
+    const int* ids, int prompt_len, int reused,
+    int every, int root_pos,
+    int id_eos, int id_inst_end, int id_tool_results_end,
+    int id_sys_end, int id_tools_end, int id_settings_end) {
+    std::vector<NcPlannedCheckpoint> plan;
+    if (!ids || prompt_len < 18) return plan;
+
+    auto add = [&](int pos, bool pinned) {
+        if (pos < 16 || pos <= reused || pos >= prompt_len) return;
+        for (auto& e : plan) {
+            if (e.pos == pos) {
+                e.pinned = e.pinned || pinned;
+                return;
+            }
+        }
+        plan.push_back({pos, pinned});
+    };
+
+    // 1. Auto-detect Tekken v15 header boundaries (first occurrence only).
+    int sys_end = 0, tools_end = 0, settings_end = 0;
+    for (int i = 0; i < prompt_len - 1; ++i) {
+        const int tok = ids[i];
+        if (sys_end == 0 && tok == id_sys_end) sys_end = i + 1;
+        else if (tools_end == 0 && tok == id_tools_end) tools_end = i + 1;
+        else if (settings_end == 0 && tok == id_settings_end) settings_end = i + 1;
+        if (settings_end > 0) break;
+    }
+    const int hdr_end = settings_end > 0 ? settings_end : (tools_end > 0 ? tools_end : sys_end);
+    if (hdr_end > 0) add(hdr_end, true);
+    if (sys_end > 0 && (hdr_end == 0 || hdr_end - sys_end >= 256)) add(sys_end, true);
+    if (root_pos > 0) add(root_pos, true);
+
+    // 2. Periodic interior checkpoints snapped to Tekken v15 turn boundaries when available.
+    if (every > 0) {
+        const int step = std::max(512, every);
+        int anchor = std::max(reused, hdr_end);
+        int target = anchor + step;
+        while (target < prompt_len - 1) {
+            int chosen = target;
+            const int lo = std::max(anchor + step / 2, target - step / 2);
+            for (int i = target - 1; i >= lo; --i) {
+                const int tok = ids[i];
+                if (tok == id_eos || tok == id_inst_end || tok == id_tool_results_end) {
+                    chosen = i + 1;
+                    break;
+                }
+            }
+            add(chosen, false);
+            anchor = chosen;
+            target = anchor + step;
+        }
+    }
+
+    // 3. Always include deepest turn boundary before the tail.
+    const int split_pos = nc_prefix_split_pos(ids, prompt_len, reused, id_eos, id_inst_end, id_tool_results_end);
+    if (split_pos > 0) add(split_pos, false);
+
+    std::sort(plan.begin(), plan.end(), [](const NcPlannedCheckpoint& a, const NcPlannedCheckpoint& b) {
+        return a.pos < b.pos;
+    });
+    return plan;
 }
 
 // Assign top VRAM + Peer VRAM expert slots from a priority-ordered expert list `ordered`.

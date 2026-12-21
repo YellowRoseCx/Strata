@@ -396,6 +396,26 @@ NcEngine::SessionResult NcEngine::save_session(const std::string& path) {
         uniq_cks.push_back(&live_cp);
     }
 
+    // Thin checkpoints to at most 8 spread entries on disk (always keeping pinned roots + tail cur_pos_)
+    // so .session files stay compact (<=192 MiB GDP state) while preserving system/tools + mid-context recovery.
+    constexpr size_t kMaxDiskCkpts = 8;
+    while (uniq_cks.size() > kMaxDiskCkpts) {
+        size_t victim = uniq_cks.size();
+        int best_span = INT32_MAX;
+        const size_t n = uniq_cks.size();
+        for (size_t i = 0; i + 1 < n; ++i) {
+            if (uniq_cks[i]->pinned) continue;
+            const int left_pos  = (i > 0) ? uniq_cks[i - 1]->pos : 0;
+            const int right_pos = uniq_cks[i + 1]->pos;
+            if (right_pos - left_pos < best_span) {
+                best_span = right_pos - left_pos;
+                victim = i;
+            }
+        }
+        if (victim == uniq_cks.size()) victim = (n >= 2) ? (n - 2) : 0;
+        uniq_cks.erase(uniq_cks.begin() + (std::ptrdiff_t)victim);
+    }
+
     const uint32_t ntok = (uint32_t)cur_pos_;
     const uint64_t kv_tok_bytes = (uint64_t)kv_row_b * 2 + (uint64_t)idx_row_b;
     const uint64_t ckpt_entry_bytes = 8ull + ckpt_gdp_bytes + (uint64_t)cfg_.dim * 2;
@@ -546,6 +566,7 @@ NcEngine::SessionResult NcEngine::save_session(const std::string& path) {
 
     res.ok = true;
     res.tokens = (int)ntok;
+    res.n_ckpts = (int)uniq_cks.size();
     res.bytes = total_bytes;
     res.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     if (!std::isfinite(res.ms) || res.ms < 0.0) res.ms = 0.0;
@@ -793,6 +814,11 @@ NcEngine::SessionResult NcEngine::restore_session(const std::string& path) {
         if (!nc_read_all(fp, cp.saved_last_h.data(), (size_t)cfg_.dim * 2, done, file_size, last_rep)) {
             return abort_dirty("io", "read_ckpt_lasth_failed");
         }
+        // Re-pin Tekken v15 system/tools/settings root checkpoints after RESTORE so spread eviction keeps them.
+        if (ck_pos >= 16 && ck_pos < hdr.ntok) {
+            const int last_tok = live_tokens[ck_pos - 1];
+            if (last_tok == 18 || last_tok == 6 || last_tok == 37) cp.pinned = true;
+        }
         cks_new.push_back(std::move(cp));
     }
 
@@ -852,6 +878,7 @@ NcEngine::SessionResult NcEngine::restore_session(const std::string& path) {
 
     res.ok = true;
     res.tokens = (int)hdr.ntok;
+    res.n_ckpts = (int)impl_->checkpoints.size();
     res.bytes = file_size;
     res.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     if (!std::isfinite(res.ms) || res.ms < 0.0) res.ms = 0.0;

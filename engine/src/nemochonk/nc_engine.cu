@@ -855,6 +855,7 @@ struct NcEngine::Impl {
     struct PrefixCheckpoint {
         int pos = 0;
         int mtp_pos = 0;
+        bool pinned = false;
         std::vector<int> tokens;
         std::vector<int> mtp_tokens;
         std::vector<GdpLayerSnap> gdp;
@@ -1060,7 +1061,7 @@ struct NcEngine::Impl {
         }
     }
 
-    static constexpr size_t kMaxCheckpoints = 4;
+    static constexpr size_t kMaxCheckpoints = 16; // 16 * 24 MiB = 384 MiB max RAM for spread + pinned root GDP checkpoints
     std::vector<PrefixCheckpoint> checkpoints;
     NcPrefixKvTracker prefix_kv;
     std::unique_ptr<strata::spec::SuffixDrafter> suffix_drafter;
@@ -4852,7 +4853,7 @@ void NcEngine::reset_state() {
     }
 }
 
-bool NcEngine::save_prefix_checkpoint() {
+bool NcEngine::save_prefix_checkpoint(bool pinned) {
     std::string err;
     if (cur_pos_ <= 0 || (int)active_tokens_.size() != cur_pos_) return false;
     if ((int)impl_->prefix_kv.kv_tokens.size() < cur_pos_) return false;
@@ -4867,6 +4868,7 @@ bool NcEngine::save_prefix_checkpoint() {
     Impl::PrefixCheckpoint cp;
     cp.pos = cur_pos_;
     cp.mtp_pos = impl_->mtp.loaded ? impl_->mtp.pos : 0;
+    cp.pinned = pinned;
     cp.tokens = active_tokens_;
     if (impl_->mtp.loaded && cp.mtp_pos > 0) {
         cp.mtp_tokens.assign(impl_->prefix_kv.mtp_kv_tokens.begin(),
@@ -4907,17 +4909,58 @@ bool NcEngine::save_prefix_checkpoint() {
         NC_CUDA_CHECK(cudaStreamSynchronize(g.stream));
     }
 
-    for (auto& existing : impl_->checkpoints) {
+    auto& cks = impl_->checkpoints;
+    for (auto& existing : cks) {
         if (existing.pos == cp.pos && existing.tokens == cp.tokens) {
+            cp.pinned = cp.pinned || existing.pinned;
             existing = std::move(cp);
             return true;
         }
     }
-    if (impl_->checkpoints.size() >= Impl::kMaxCheckpoints) {
-        impl_->checkpoints.erase(impl_->checkpoints.begin());
+    if (cks.size() >= Impl::kMaxCheckpoints) {
+        std::sort(cks.begin(), cks.end(), [](const Impl::PrefixCheckpoint& a, const Impl::PrefixCheckpoint& b) {
+            return a.pos < b.pos;
+        });
+        size_t victim = cks.size();
+        if (opts_.prompt_cache_spread) {
+            // Keep pinned system/tools roots and the newest 2 tail checkpoints; evict the interior
+            // unpinned checkpoint whose removal leaves the smallest gap between its neighbors.
+            int best_span = INT32_MAX;
+            const size_t n = cks.size();
+            const size_t tail_guard = (n >= 2) ? (n - 2) : 0;
+            for (size_t i = 0; i < tail_guard; ++i) {
+                if (cks[i].pinned) continue;
+                const int left_pos  = (i > 0) ? cks[i - 1].pos : 0;
+                const int right_pos = (i + 1 < n) ? cks[i + 1].pos : cp.pos;
+                const int span = right_pos - left_pos;
+                if (span < best_span) {
+                    best_span = span;
+                    victim = i;
+                }
+            }
+        }
+        if (victim == cks.size()) {
+            for (size_t i = 0; i < cks.size(); ++i) {
+                if (!cks[i].pinned) { victim = i; break; }
+            }
+        }
+        if (victim == cks.size()) victim = 0;
+        cks.erase(cks.begin() + (std::ptrdiff_t)victim);
     }
-    impl_->checkpoints.push_back(std::move(cp));
+    cks.push_back(std::move(cp));
+    std::sort(cks.begin(), cks.end(), [](const Impl::PrefixCheckpoint& a, const Impl::PrefixCheckpoint& b) {
+        return a.pos < b.pos;
+    });
     return true;
+}
+
+std::vector<int> NcEngine::checkpoint_positions() const {
+    std::vector<int> out;
+    if (!impl_) return out;
+    out.reserve(impl_->checkpoints.size());
+    for (const auto& cp : impl_->checkpoints) out.push_back(cp.pos);
+    std::sort(out.begin(), out.end());
+    return out;
 }
 
 int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& err) {
@@ -4927,6 +4970,17 @@ int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& er
         return 0;
     }
     const int max_match = prompt_len - 1; // leave >= 1 token to forward for output logits
+    const int prev_pos = cur_pos_;
+
+    // Compute LCP against active_tokens_ for diagnostics.
+    int active_lcp = 0;
+    {
+        const int lim = std::min<int>((int)active_tokens_.size(), max_match);
+        while (active_lcp < lim && active_tokens_[(size_t)active_lcp] != -1 &&
+               active_tokens_[(size_t)active_lcp] == token_ids[active_lcp]) {
+            active_lcp++;
+        }
+    }
 
     // Fast path: exact append onto active KV + GDP state (zero copy, zero rollback)
     if (cur_pos_ > 0 && cur_pos_ <= max_match &&
@@ -4951,6 +5005,15 @@ int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& er
     const Impl::PrefixCheckpoint* best = (best_idx >= 0) ? &impl_->checkpoints[(size_t)best_idx] : nullptr;
 
     if (!best) {
+        if (prev_pos > 0) {
+            std::fprintf(stderr, "strata serve: prefix miss (prev_pos=%d, lcp=%d of %d, %zu checkpoints:",
+                         prev_pos, active_lcp, prompt_len, impl_->checkpoints.size());
+            for (const auto& c : impl_->checkpoints) {
+                std::fprintf(stderr, " %d%s", c.pos, c.pinned ? "*" : "");
+            }
+            std::fprintf(stderr, ")\n");
+            std::fflush(stderr);
+        }
         reset_state();
         return 0;
     }
@@ -5000,6 +5063,11 @@ int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& er
     impl_->mtp_accept_ema = 0.70;
     impl_->mtp_eff_depth = opts_.mtp_depth;
     impl_->mtp_cooldown = 0;
+    if (prev_pos > 0 && best->pos < prev_pos) {
+        std::fprintf(stderr, "strata serve: prefix checkpoint rollback: reused %d of %d (prev_pos=%d, lcp=%d)\n",
+                     best->pos, prompt_len, prev_pos, active_lcp);
+        std::fflush(stderr);
+    }
     return best->pos;
 }
 

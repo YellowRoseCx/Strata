@@ -128,6 +128,9 @@ void print_usage() {
         "  --kv bf16|fp16|q8_0|q4_0  DSA K/V cache format (default: bf16; int8 alias for q8_0)\n"
         "  --kv-disk-dir PATH     Opt-in io_uring+O_DIRECT sparse K/V disk directory (zero swap, auto-unlinked)\n"
         "  --kv-gpu-tokens N      Recent K/V tokens kept in VRAM ring when --kv-disk-dir is set (default: 32768)\n"
+        "  --prompt-cache-every N Periodic GDP checkpoint interval during prefill (default: 4096, 0 = off)\n"
+        "  --prompt-cache-spread  Keep pinned system/tools roots + evenly spread GDP checkpoints (default: on)\n"
+        "  --prompt-cache-root N  Optional explicit pinned root checkpoint token position (default: auto)\n"
         "  --promote N            Dynamic LRU expert promotion threshold in decode (default: 3, 0 = off)\n"
         "  --expert-profile P     Hot-expert preload profile: auto | off | PATH (default: auto)\n"
         "  --overlap 0|1          Shortcut MoE CPU/GPU overlap (default: 1)\n"
@@ -303,12 +306,20 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
             if (sr.ok) {
                 std::printf("%s %d %llu %.2f\n", is_save ? "SAVED" : "RESTORED",
                             sr.tokens, (unsigned long long)sr.bytes, sr.ms);
+                std::fprintf(stderr, "strata serve: session %s %d tokens, %d checkpoints, %llu bytes %s %s in %.1f ms\n",
+                             is_save ? "saved" : "restored",
+                             sr.tokens, sr.n_ckpts, (unsigned long long)sr.bytes,
+                             is_save ? "to" : "from", spath.c_str(), sr.ms);
+                std::fflush(stderr);
             } else {
                 std::string reason = sr.err_msg;
                 for (char& c : reason) if (c == '\r' || c == '\n' || c == '\0') c = ' ';
                 if (reason.empty()) reason = "error";
                 const std::string kind = sr.err_kind.empty() ? "io" : sr.err_kind;
                 std::printf("SERR %s 0 %s\n", kind.c_str(), reason.c_str());
+                std::fprintf(stderr, "strata serve: session %s failed (%s): %s\n",
+                             is_save ? "save" : "restore", kind.c_str(), reason.c_str());
+                std::fflush(stderr);
             }
             std::fflush(stdout);
             continue;
@@ -529,9 +540,13 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                     std::fflush(stdout);
                 }
 
-                const int split_pos = nc_prefix_split_pos(
+                const auto ckpt_plan = nc_plan_prefix_checkpoints(
                     expanded_ids.data(), (int)expanded_ids.size(), reused,
-                    TekkenTokenizer::ID_EOS, TekkenTokenizer::ID_INST_END);
+                    opts.prompt_cache_every, opts.prompt_cache_root,
+                    TekkenTokenizer::ID_EOS, TekkenTokenizer::ID_INST_END,
+                    TekkenTokenizer::ID_TOOL_RESULTS_END, TekkenTokenizer::ID_SYS_END,
+                    TekkenTokenizer::ID_AVAIL_TOOLS_END, TekkenTokenizer::ID_SETTINGS_END);
+                size_t next_ck = 0;
 
                 eng.reset_stats();
                 int forwarded = 0;
@@ -565,9 +580,10 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                             break;
                         }
                         const int cur_abs = seg.start + seg_skip + op_off;
+                        while (next_ck < ckpt_plan.size() && ckpt_plan[next_ck].pos <= cur_abs) next_ck++;
                         int chunk = std::min(rem_len - op_off, step_chunk);
-                        if (split_pos > cur_abs && cur_abs + chunk > split_pos) {
-                            chunk = split_pos - cur_abs;
+                        if (next_ck < ckpt_plan.size() && cur_abs + chunk > ckpt_plan[next_ck].pos) {
+                            chunk = ckpt_plan[next_ck].pos - cur_abs;
                         }
                         const bool is_last = (si + 1 == segs.size()) && (op_off + chunk == rem_len);
                         const bool want_logits = is_last && (max_new > 0) && (temp > 0.0f);
@@ -589,8 +605,9 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                         }
                         op_off += chunk;
                         forwarded += chunk;
-                        if (split_pos > 0 && eng.cur_pos() == split_pos && eng.cur_pos() >= 16) {
-                            eng.save_prefix_checkpoint();
+                        if (next_ck < ckpt_plan.size() && eng.cur_pos() == ckpt_plan[next_ck].pos) {
+                            eng.save_prefix_checkpoint(ckpt_plan[next_ck].pinned);
+                            next_ck++;
                         }
                         const double cur_pp_ms = std::chrono::duration<double, std::milli>(
                             std::chrono::steady_clock::now() - t0).count();
@@ -616,9 +633,13 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                 }
 
                 const int delta = (int)ids.size() - reused;
-                const int split_pos = nc_prefix_split_pos(
+                const auto ckpt_plan = nc_plan_prefix_checkpoints(
                     ids.data(), (int)ids.size(), reused,
-                    TekkenTokenizer::ID_EOS, TekkenTokenizer::ID_INST_END);
+                    opts.prompt_cache_every, opts.prompt_cache_root,
+                    TekkenTokenizer::ID_EOS, TekkenTokenizer::ID_INST_END,
+                    TekkenTokenizer::ID_TOOL_RESULTS_END, TekkenTokenizer::ID_SYS_END,
+                    TekkenTokenizer::ID_AVAIL_TOOLS_END, TekkenTokenizer::ID_SETTINGS_END);
+                size_t next_ck = 0;
 
                 eng.reset_stats();
                 auto t0 = std::chrono::steady_clock::now();
@@ -628,9 +649,11 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                         stopped_prefill = true;
                         break;
                     }
+                    const int cur_abs = reused + off;
+                    while (next_ck < ckpt_plan.size() && ckpt_plan[next_ck].pos <= cur_abs) next_ck++;
                     int chunk = std::min(delta - off, step_chunk);
-                    if (split_pos > reused + off && reused + off + chunk > split_pos) {
-                        chunk = split_pos - (reused + off);
+                    if (next_ck < ckpt_plan.size() && cur_abs + chunk > ckpt_plan[next_ck].pos) {
+                        chunk = ckpt_plan[next_ck].pos - cur_abs;
                     }
                     const bool is_last = (off + chunk == delta);
                     const bool want_logits = is_last && (max_new > 0) && (temp > 0.0f);
@@ -643,8 +666,9 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                         break;
                     }
                     off += chunk;
-                    if (split_pos > 0 && reused + off == split_pos && eng.cur_pos() >= 16) {
-                        eng.save_prefix_checkpoint();
+                    if (next_ck < ckpt_plan.size() && reused + off == ckpt_plan[next_ck].pos) {
+                        eng.save_prefix_checkpoint(ckpt_plan[next_ck].pinned);
+                        next_ck++;
                     }
                     const double cur_pp_ms = std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - t0).count();
@@ -658,8 +682,8 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                     std::chrono::steady_clock::now() - t0).count();
             }
 
-            if (!stopped_prefill && image_paths.empty() && eng.cur_pos() >= 16) {
-                eng.save_prefix_checkpoint();
+            if (!stopped_prefill && eng.cur_pos() >= 16) {
+                eng.save_prefix_checkpoint(false);
             }
             if (stopped_prefill) {
                 const auto& pst = eng.stats();
@@ -764,18 +788,49 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
 
             const double tg_ms = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - tg0).count();
-            if (gen_cnt > 0 && image_paths.empty() && eng.cur_pos() >= 16) {
-                eng.save_prefix_checkpoint();
+            if (gen_cnt > 0 && eng.cur_pos() >= 16) {
+                eng.save_prefix_checkpoint(false);
             }
             const auto& st = eng.stats();
+            const uint64_t exp_hits = st.vram_expert_hits + st.peer_expert_hits;
             std::printf("DONE %d %zu %.2f %.2f %s %llu %llu %d %llu %llu\n",
                         gen_cnt, effective_prompt_tokens, pp_ms, tg_ms, finish,
                         (unsigned long long)st.mtp_accepted,
                         (unsigned long long)st.mtp_drafted,
                         reused,
-                        (unsigned long long)(st.vram_expert_hits + st.peer_expert_hits),
+                        (unsigned long long)exp_hits,
                         (unsigned long long)st.total_expert_lookups);
             std::fflush(stdout);
+
+            // Qwen-style per-request stderr summary for the engine .log file (does not affect stdout protocol).
+            const int read_toks = std::max(0, (int)effective_prompt_tokens - reused);
+            const double pp_tps = (pp_ms > 1e-6 && read_toks > 0) ? ((double)read_toks * 1000.0 / pp_ms) : 0.0;
+            const double tg_tps = (tg_ms > 1e-6 && gen_cnt > 0) ? ((double)gen_cnt * 1000.0 / tg_ms) : 0.0;
+            const auto ckpts = eng.checkpoint_positions();
+            std::fprintf(stderr, "strata serve: prompt %zu tokens = %d reused + %d read in %.0f ms (%.1f tok/s), "
+                         "%d generated in %.0f ms (%.1f tok/s), drafts accepted %llu of %llu, %zu checkpoints [",
+                         effective_prompt_tokens, reused, read_toks, pp_ms, pp_tps,
+                         gen_cnt, tg_ms, tg_tps,
+                         (unsigned long long)st.mtp_accepted, (unsigned long long)st.mtp_drafted,
+                         ckpts.size());
+            for (size_t ci = 0; ci < ckpts.size(); ++ci) {
+                std::fprintf(stderr, "%s%d", ci ? ", " : "", ckpts[ci]);
+            }
+            std::fprintf(stderr, "]\n");
+            if (st.total_expert_lookups > 0) {
+                std::fprintf(stderr, "strata serve: decode expert cache hit rate: %.1f%% (%llu hits / %llu lookups)\n",
+                             100.0 * (double)exp_hits / (double)st.total_expert_lookups,
+                             (unsigned long long)exp_hits, (unsigned long long)st.total_expert_lookups);
+            }
+            if (st.kv_gpu_hits > 0 || st.kv_disk_misses > 0 || st.kv_disk_pages_read > 0) {
+                const uint64_t kv_tot = st.kv_gpu_hits + st.kv_disk_misses;
+                const double kv_hit = kv_tot > 0 ? (100.0 * (double)st.kv_gpu_hits / (double)kv_tot) : 100.0;
+                std::fprintf(stderr, "strata serve: KV disk: %.1f%% VRAM ring hit (%llu/%llu), read %llu pages (%.1f ms), write %llu pages (%.1f ms)\n",
+                             kv_hit, (unsigned long long)st.kv_gpu_hits, (unsigned long long)kv_tot,
+                             (unsigned long long)st.kv_disk_pages_read, st.kv_disk_read_ms,
+                             (unsigned long long)st.kv_disk_pages_written, st.kv_disk_write_ms);
+            }
+            std::fflush(stderr);
         }
     }
 
@@ -842,6 +897,15 @@ int main(int argc, char** argv) {
         else if (a == "--kv-init") opts.kv_init_tokens = std::max(256, std::atoi(nx().c_str()));
         else if (a == "--kv-disk-dir") opts.kv_disk_dir = nx();
         else if (a == "--kv-gpu-tokens") opts.kv_gpu_tokens = std::max(0, std::atoi(nx().c_str()));
+        else if (a == "--prompt-cache-every") opts.prompt_cache_every = std::max(0, std::atoi(nx().c_str()));
+        else if (a == "--prompt-cache-spread") {
+            if (i + 1 < argc && (std::string(argv[i + 1]) == "0" || std::string(argv[i + 1]) == "1")) {
+                opts.prompt_cache_spread = (std::atoi(argv[++i]) != 0);
+            } else {
+                opts.prompt_cache_spread = true;
+            }
+        }
+        else if (a == "--prompt-cache-root") opts.prompt_cache_root = std::max(0, std::atoi(nx().c_str()));
         else if (a == "--kv") {
             std::string v = nx();
             for (char& ch : v) ch = (char)std::tolower((unsigned char)ch);
