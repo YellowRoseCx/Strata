@@ -2416,10 +2416,12 @@ struct NcEngine::Impl {
             const int tc = t1 - t0;
             const int n_stage = (int)g.used_stage_toks.size();
             if (n_stage > 0) {
+                if (stats) stats->kv_ram_lookups += (uint64_t)n_stage;
                 if (!kv_disk->gather_tokens(c.disk_layer_id, g.used_stage_toks.data(), n_stage,
                                             g.h_kv_stage_k, g.h_kv_stage_v,
                                             stats ? &stats->kv_disk_pages_read : nullptr,
-                                            stats ? &stats->kv_disk_read_ms : nullptr, disk_err)) {
+                                            stats ? &stats->kv_disk_read_ms : nullptr, disk_err,
+                                            stats ? &stats->kv_ram_hits : nullptr)) {
                     std::fprintf(stderr, "[nc] FATAL KV disk gather failed: %s\n", disk_err.c_str());
                     std::fflush(stderr);
                     std::abort();
@@ -4799,9 +4801,10 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                      100.0 * (total_vram_exp + total_peer_exp) / total_moe_exp,
                      total_peer_exp, placement_.expert_ram_gib);
         if (impl_->kv_disk && impl_->kv_disk->is_open()) {
-            std::fprintf(stderr, "[nc]   KV disk tier (%s, %s): dir=%s | gpu_window=%d/%d tok | %d tok/4KiB | VRAM saved=%.1f MiB\n",
+            std::fprintf(stderr, "[nc]   KV disk tier (%s, %s, %zu MiB RAM cache): dir=%s | gpu_window=%d/%d tok | %d tok/4KiB | VRAM saved=%.1f MiB\n",
                          impl_->kv_disk->using_io_uring() ? "io_uring" : "pread",
                          impl_->kv_disk->direct_io() ? "O_DIRECT" : "buffered",
+                         impl_->kv_disk->ram_cache_mib(),
                          impl_->kv_disk->dir().c_str(),
                          impl_->kv_disk_gpu_tokens, opts.max_ctx,
                          impl_->kv_disk->toks_per_page(),

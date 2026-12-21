@@ -65,22 +65,6 @@ struct NcScopedStage {
     }
 };
 
-static inline int nc_fseek64(std::FILE* fp, int64_t off, int origin) {
-#if defined(_WIN32)
-    return _fseeki64(fp, off, origin);
-#else
-    return fseeko(fp, static_cast<off_t>(off), origin);
-#endif
-}
-
-static inline int64_t nc_ftell64(std::FILE* fp) {
-#if defined(_WIN32)
-    return static_cast<int64_t>(_ftelli64(fp));
-#else
-    return static_cast<int64_t>(ftello(fp));
-#endif
-}
-
 static inline uint64_t nc_fnv1a(uint64_t h, const void* data, size_t n) {
     const uint8_t* p = static_cast<const uint8_t*>(data);
     for (size_t i = 0; i < n; ++i) {
@@ -139,24 +123,291 @@ static inline void nc_maybe_progress(uint64_t done, uint64_t total, uint64_t& la
     }
 }
 
-static bool nc_write_all(std::FILE* fp, const void* src, size_t n, uint64_t& done, uint64_t total, uint64_t& last_rep) {
+// Direct (O_DIRECT) 4 KiB-aligned buffered session I/O on Linux so multi-GiB .session saves/restores
+// bypass Linux page cache (preventing 13-17 s dirty-writeback stalls against 44 GiB pinned host RAM).
+// Automatically falls back to buffered fd I/O + POSIX_FADV_DONTNEED on filesystems without O_DIRECT.
+struct NcSessionWriter {
+    static constexpr size_t kAlign = 4096;
+    static constexpr size_t kBufBytes = 4u << 20;  // 4 MiB aligned staging buffer
+#if defined(__linux__)
+    int fd = -1;
+    bool direct = false;
+    uint8_t* buf = nullptr;
+    size_t used = 0;
+    uint64_t flushed_off = 0;
+    uint64_t total_written = 0;
+
+    ~NcSessionWriter() { abort_close(); }
+
+    bool open(const std::string& path) {
+        abort_close();
+        void* p = nullptr;
+        if (posix_memalign(&p, kAlign, kBufBytes) != 0 || !p) return false;
+        buf = static_cast<uint8_t*>(p);
+        used = 0;
+        flushed_off = 0;
+        total_written = 0;
+        direct = true;
+        fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_DIRECT, 0644);
+        if (fd < 0 && (errno == EINVAL || errno == EOPNOTSUPP || errno == EPERM)) {
+            direct = false;
+            fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        }
+        if (fd < 0) {
+            std::free(buf);
+            buf = nullptr;
+            return false;
+        }
+        return true;
+    }
+
+    bool flush_raw(size_t nbytes) {
+        size_t off = 0;
+        while (off < nbytes) {
+            const ssize_t w = ::write(fd, buf + off, nbytes - off);
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                return false;
+            }
+            if (w == 0) return false;
+            off += (size_t)w;
+        }
+        if (!direct && nbytes > 0) {
+            (void)sync_file_range(fd, (off64_t)flushed_off, (off64_t)nbytes, SYNC_FILE_RANGE_WRITE);
+            (void)posix_fadvise(fd, (off_t)flushed_off, (off_t)nbytes, POSIX_FADV_DONTNEED);
+        }
+        flushed_off += nbytes;
+        return true;
+    }
+
+    bool write(const void* src, size_t n) {
+        const uint8_t* p = static_cast<const uint8_t*>(src);
+        while (n > 0) {
+            const size_t take = std::min(n, kBufBytes - used);
+            std::memcpy(buf + used, p, take);
+            used += take;
+            p += take;
+            n -= take;
+            total_written += take;
+            if (used == kBufBytes) {
+                if (!flush_raw(kBufBytes)) return false;
+                used = 0;
+            }
+        }
+        return true;
+    }
+
+    bool finish() {
+        if (fd < 0) return false;
+        bool ok = true;
+        if (used > 0) {
+            if (direct) {
+                const size_t aligned = (used + kAlign - 1u) & ~(kAlign - 1u);
+                if (aligned > used) std::memset(buf + used, 0, aligned - used);
+                ok = flush_raw(aligned);
+                if (ok && ::ftruncate(fd, (off_t)total_written) != 0) ok = false;
+            } else {
+                ok = flush_raw(used);
+            }
+            used = 0;
+        }
+        if (!direct && total_written > 0) {
+            (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+        }
+        const int rc = ::close(fd);
+        fd = -1;
+        std::free(buf);
+        buf = nullptr;
+        return ok && (rc == 0);
+    }
+
+    void abort_close() {
+        if (fd >= 0) { ::close(fd); fd = -1; }
+        if (buf) { std::free(buf); buf = nullptr; }
+        used = 0;
+        flushed_off = 0;
+        total_written = 0;
+    }
+#else
+    std::FILE* fp = nullptr;
+    ~NcSessionWriter() { abort_close(); }
+    bool open(const std::string& path) {
+        abort_close();
+        fp = std::fopen(path.c_str(), "wb");
+        return fp != nullptr;
+    }
+    bool write(const void* src, size_t n) {
+        return n == 0 || (fp && std::fwrite(src, 1, n, fp) == n);
+    }
+    bool finish() {
+        if (!fp) return false;
+        const bool ok = (std::fflush(fp) == 0);
+        const bool cok = (std::fclose(fp) == 0);
+        fp = nullptr;
+        return ok && cok;
+    }
+    void abort_close() {
+        if (fp) { std::fclose(fp); fp = nullptr; }
+    }
+#endif
+};
+
+struct NcSessionReader {
+    static constexpr size_t kAlign = 4096;
+    static constexpr size_t kBufBytes = (4u << 20) + kAlign;  // 4 MiB + 4 KiB so unaligned 4 MiB reads fit in 1 pread
+#if defined(__linux__)
+    int fd = -1;
+    bool direct = false;
+    uint8_t* buf = nullptr;
+    uint64_t file_size = 0;
+    uint64_t pos = 0;
+    uint64_t win_off = 0;
+    size_t win_len = 0;
+
+    ~NcSessionReader() { close(); }
+
+    bool open(const std::string& path, uint64_t fsize) {
+        close();
+        void* p = nullptr;
+        if (posix_memalign(&p, kAlign, kBufBytes) != 0 || !p) return false;
+        buf = static_cast<uint8_t*>(p);
+        file_size = fsize;
+        pos = 0;
+        win_off = 0;
+        win_len = 0;
+        direct = true;
+        fd = ::open(path.c_str(), O_RDONLY | O_DIRECT);
+        if (fd < 0 && (errno == EINVAL || errno == EOPNOTSUPP || errno == EPERM)) {
+            direct = false;
+            fd = ::open(path.c_str(), O_RDONLY);
+        }
+        if (fd < 0) {
+            std::free(buf);
+            buf = nullptr;
+            return false;
+        }
+        return true;
+    }
+
+    bool fill_window() {
+        if (pos >= file_size) return false;
+        const uint64_t aligned_off = pos & ~uint64_t(kAlign - 1u);
+        const uint64_t rem = file_size - aligned_off;
+        const size_t target = (size_t)std::min<uint64_t>(rem, kBufBytes);
+        size_t want = direct ? ((target + kAlign - 1u) & ~(kAlign - 1u)) : target;
+        if (want > kBufBytes) want = kBufBytes;
+        size_t got = 0;
+        while (got < target) {
+            const ssize_t r = ::pread(fd, buf + got, want - got, (off_t)(aligned_off + got));
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                return false;
+            }
+            if (r == 0) break;
+            got += (size_t)r;
+        }
+        if (got == 0) return false;
+        win_off = aligned_off;
+        win_len = std::min(got, target);
+        return (pos >= win_off && pos < win_off + win_len);
+    }
+
+    bool read(void* dst, size_t n) {
+        if (n == 0) return true;
+        if (pos > file_size || n > file_size - pos) return false;
+        uint8_t* p = static_cast<uint8_t*>(dst);
+        while (n > 0) {
+            if (pos < win_off || pos >= win_off + win_len) {
+                if (!fill_window()) return false;
+            }
+            const size_t off_in_win = (size_t)(pos - win_off);
+            const size_t take = std::min(n, win_len - off_in_win);
+            std::memcpy(p, buf + off_in_win, take);
+            p += take;
+            pos += take;
+            n -= take;
+        }
+        return true;
+    }
+
+    bool seek_abs(int64_t off) {
+        if (off < 0 || (uint64_t)off > file_size) return false;
+        pos = (uint64_t)off;
+        return true;
+    }
+
+    bool seek_cur(int64_t delta) {
+        return seek_abs((int64_t)pos + delta);
+    }
+
+    int64_t tell() const { return (int64_t)pos; }
+
+    void close() {
+        if (fd >= 0) {
+            if (!direct) (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+            ::close(fd);
+            fd = -1;
+        }
+        if (buf) { std::free(buf); buf = nullptr; }
+        win_off = 0;
+        win_len = 0;
+        pos = 0;
+        file_size = 0;
+    }
+#else
+    std::FILE* fp = nullptr;
+    ~NcSessionReader() { close(); }
+    bool open(const std::string& path, uint64_t) {
+        close();
+        fp = std::fopen(path.c_str(), "rb");
+        return fp != nullptr;
+    }
+    bool read(void* dst, size_t n) {
+        return n == 0 || (fp && std::fread(dst, 1, n, fp) == n);
+    }
+    bool seek_abs(int64_t off) {
+#if defined(_WIN32)
+        return fp && _fseeki64(fp, off, SEEK_SET) == 0;
+#else
+        return fp && fseeko(fp, static_cast<off_t>(off), SEEK_SET) == 0;
+#endif
+    }
+    bool seek_cur(int64_t delta) {
+#if defined(_WIN32)
+        return fp && _fseeki64(fp, delta, SEEK_CUR) == 0;
+#else
+        return fp && fseeko(fp, static_cast<off_t>(delta), SEEK_CUR) == 0;
+#endif
+    }
+    int64_t tell() const {
+#if defined(_WIN32)
+        return fp ? static_cast<int64_t>(_ftelli64(fp)) : -1;
+#else
+        return fp ? static_cast<int64_t>(ftello(fp)) : -1;
+#endif
+    }
+    void close() { if (fp) { std::fclose(fp); fp = nullptr; } }
+#endif
+};
+
+static bool nc_write_all(NcSessionWriter& wf, const void* src, size_t n, uint64_t& done, uint64_t total, uint64_t& last_rep) {
     if (n == 0) return true;
-    if (std::fwrite(src, 1, n, fp) != n) return false;
+    if (!wf.write(src, n)) return false;
     done += n;
     nc_maybe_progress(done, total, last_rep);
     return true;
 }
 
-static bool nc_read_all(std::FILE* fp, void* dst, size_t n, uint64_t& done, uint64_t total, uint64_t& last_rep) {
+static bool nc_read_all(NcSessionReader& rf, void* dst, size_t n, uint64_t& done, uint64_t total, uint64_t& last_rep) {
     if (n == 0) return true;
-    if (std::fread(dst, 1, n, fp) != n) return false;
+    if (!rf.read(dst, n)) return false;
     done += n;
     nc_maybe_progress(done, total, last_rep);
     return true;
 }
 
 static bool nc_dev_to_file(int dev_id, cudaStream_t stream, const void* d_src, size_t nbytes,
-                           std::FILE* fp, NcScopedStage& stage, uint64_t& done, uint64_t total,
+                           NcSessionWriter& wf, NcScopedStage& stage, uint64_t& done, uint64_t total,
                            uint64_t& last_rep, std::string& err, bool& is_cuda_err) {
     is_cuda_err = false;
     if (nbytes == 0) return true;
@@ -174,7 +425,7 @@ static bool nc_dev_to_file(int dev_id, cudaStream_t stream, const void* d_src, s
             err = std::string("gpu_d2h_failed: ") + cudaGetErrorString(ce);
             return false;
         }
-        if (!nc_write_all(fp, buf, chunk, done, total, last_rep)) {
+        if (!nc_write_all(wf, buf, chunk, done, total, last_rep)) {
             err = "file_write_failed";
             return false;
         }
@@ -183,7 +434,7 @@ static bool nc_dev_to_file(int dev_id, cudaStream_t stream, const void* d_src, s
     return true;
 }
 
-static bool nc_file_to_dev(int dev_id, cudaStream_t stream, std::FILE* fp, void* d_dst, size_t nbytes,
+static bool nc_file_to_dev(int dev_id, cudaStream_t stream, NcSessionReader& rf, void* d_dst, size_t nbytes,
                            NcScopedStage& stage, uint64_t& done, uint64_t total, uint64_t& last_rep,
                            std::string& err) {
     if (nbytes == 0) return true;
@@ -194,7 +445,7 @@ static bool nc_file_to_dev(int dev_id, cudaStream_t stream, std::FILE* fp, void*
     size_t off = 0;
     while (off < nbytes) {
         const size_t chunk = std::min(NcScopedStage::kBytes, nbytes - off);
-        if (!nc_read_all(fp, buf, chunk, done, total, last_rep)) {
+        if (!nc_read_all(rf, buf, chunk, done, total, last_rep)) {
             err = "file_read_failed";
             return false;
         }
@@ -210,7 +461,7 @@ static bool nc_file_to_dev(int dev_id, cudaStream_t stream, std::FILE* fp, void*
 }
 
 static bool nc_kv_disk_to_file(NcKvDiskStore& disk, int layer, bool is_v, int ntok, size_t kv_row_b,
-                               std::FILE* fp, NcScopedStage& stage, uint64_t& done, uint64_t total,
+                               NcSessionWriter& wf, NcScopedStage& stage, uint64_t& done, uint64_t total,
                                uint64_t& last_rep, std::string& err) {
     if (ntok <= 0) return true;
     uint8_t* buf = stage.get();
@@ -220,7 +471,7 @@ static bool nc_kv_disk_to_file(NcKvDiskStore& disk, int layer, bool is_v, int nt
         if (!disk.read_range(layer, pos0, cnt, is_v ? nullptr : buf, is_v ? buf : nullptr, err)) {
             return false;
         }
-        if (!nc_write_all(fp, buf, (size_t)cnt * kv_row_b, done, total, last_rep)) {
+        if (!nc_write_all(wf, buf, (size_t)cnt * kv_row_b, done, total, last_rep)) {
             err = "file_write_failed";
             return false;
         }
@@ -229,10 +480,10 @@ static bool nc_kv_disk_to_file(NcKvDiskStore& disk, int layer, bool is_v, int nt
 }
 
 static bool nc_file_to_kv_disk(NcKvDiskStore& disk, int dev_id, cudaStream_t stream, DsaCache& dc,
-                               int ntok, size_t kv_row_b, std::FILE* fp, uint64_t& done, uint64_t total,
+                               int ntok, size_t kv_row_b, NcSessionReader& rf, uint64_t& done, uint64_t total,
                                uint64_t& last_rep, std::string& err) {
     if (ntok <= 0) return true;
-    const int64_t k_off = nc_ftell64(fp);
+    const int64_t k_off = rf.tell();
     const int64_t kv_bytes = (int64_t)ntok * (int64_t)kv_row_b;
     const int64_t v_off = k_off + kv_bytes;
     const int64_t end_off = v_off + kv_bytes;
@@ -250,13 +501,13 @@ static bool nc_file_to_kv_disk(NcKvDiskStore& disk, int dev_id, cudaStream_t str
     for (int pos0 = 0; pos0 < ntok; pos0 += chunk_toks) {
         const int cnt = std::min(chunk_toks, ntok - pos0);
         const size_t bytes = (size_t)cnt * kv_row_b;
-        if (nc_fseek64(fp, k_off + (int64_t)pos0 * (int64_t)kv_row_b, SEEK_SET) != 0 ||
-            !nc_read_all(fp, k_buf.data(), bytes, done, total, last_rep)) {
+        if (!rf.seek_abs(k_off + (int64_t)pos0 * (int64_t)kv_row_b) ||
+            !nc_read_all(rf, k_buf.data(), bytes, done, total, last_rep)) {
             err = "file_read_failed";
             return false;
         }
-        if (nc_fseek64(fp, v_off + (int64_t)pos0 * (int64_t)kv_row_b, SEEK_SET) != 0 ||
-            !nc_read_all(fp, v_buf.data(), bytes, done, total, last_rep)) {
+        if (!rf.seek_abs(v_off + (int64_t)pos0 * (int64_t)kv_row_b) ||
+            !nc_read_all(rf, v_buf.data(), bytes, done, total, last_rep)) {
             err = "file_read_failed";
             return false;
         }
@@ -292,7 +543,7 @@ static bool nc_file_to_kv_disk(NcKvDiskStore& disk, int dev_id, cudaStream_t str
         }
     }
     dc.gpu_high_water = ntok;
-    if (nc_fseek64(fp, end_off, SEEK_SET) != 0) { err = "seek_kv_end_failed"; return false; }
+    if (!rf.seek_abs(end_off)) { err = "seek_kv_end_failed"; return false; }
     return true;
 }
 
@@ -396,14 +647,15 @@ NcEngine::SessionResult NcEngine::save_session(const std::string& path) {
         uniq_cks.push_back(&live_cp);
     }
 
-    // Thin checkpoints to at most 8 spread entries on disk (always keeping pinned roots + tail cur_pos_)
-    // so .session files stay compact (<=192 MiB GDP state) while preserving system/tools + mid-context recovery.
+    // Thin checkpoints to at most 8 spread entries on disk (always keeping pinned roots + pre-reply prompt-end
+    // n-2 + reply-end n-1) so .session files stay compact (<=192 MiB GDP state) and survive [THINK] stripping.
     constexpr size_t kMaxDiskCkpts = 8;
     while (uniq_cks.size() > kMaxDiskCkpts) {
         size_t victim = uniq_cks.size();
         int best_span = INT32_MAX;
         const size_t n = uniq_cks.size();
-        for (size_t i = 0; i + 1 < n; ++i) {
+        const size_t tail_guard = (n >= 2) ? (n - 2) : 0;
+        for (size_t i = 0; i < tail_guard; ++i) {
             if (uniq_cks[i]->pinned) continue;
             const int left_pos  = (i > 0) ? uniq_cks[i - 1]->pos : 0;
             const int right_pos = uniq_cks[i + 1]->pos;
@@ -412,7 +664,7 @@ NcEngine::SessionResult NcEngine::save_session(const std::string& path) {
                 victim = i;
             }
         }
-        if (victim == uniq_cks.size()) victim = (n >= 2) ? (n - 2) : 0;
+        if (victim == uniq_cks.size()) victim = (tail_guard > 0) ? (tail_guard - 1) : 0;
         uniq_cks.erase(uniq_cks.begin() + (std::ptrdiff_t)victim);
     }
 
@@ -452,31 +704,31 @@ NcEngine::SessionResult NcEngine::save_session(const std::string& path) {
     }
 
     const uint64_t total_bytes = sizeof(NcEngineSessionHeader) + payload_bytes;
-    std::FILE* fp = std::fopen(tmp_path.string().c_str(), "wb");
-    if (!fp) return fail(nc_write_err_kind(dst_path, total_bytes), "open_tmp_failed");
+    NcSessionWriter wf;
+    if (!wf.open(tmp_path.string())) return fail(nc_write_err_kind(dst_path, total_bytes), "open_tmp_failed");
 
     uint64_t done = 0, last_rep = 0;
     auto fail_write = [&](const char* kind, const std::string& msg) -> NcEngine::SessionResult {
-        if (fp) { std::fclose(fp); fp = nullptr; }
+        wf.abort_close();
         std::error_code ec;
         std::filesystem::remove(tmp_path, ec);
         return fail(kind, msg);
     };
 
-    if (!nc_write_all(fp, &hdr, sizeof(hdr), done, total_bytes, last_rep)) {
+    if (!nc_write_all(wf, &hdr, sizeof(hdr), done, total_bytes, last_rep)) {
         return fail_write(nc_write_err_kind(dst_path, total_bytes - done), "write_header_failed");
     }
 
     std::vector<int32_t> tok32(ntok);
     for (uint32_t i = 0; i < ntok; ++i) tok32[i] = (int32_t)active_tokens_[i];
-    if (!nc_write_all(fp, tok32.data(), tok32.size() * sizeof(int32_t), done, total_bytes, last_rep)) {
+    if (!nc_write_all(wf, tok32.data(), tok32.size() * sizeof(int32_t), done, total_bytes, last_rep)) {
         return fail_write(nc_write_err_kind(dst_path, total_bytes - done), "write_tokens_failed");
     }
 
     if (save_mtp) {
         std::vector<int32_t> mtok32(mtp_pos);
         for (uint32_t i = 0; i < mtp_pos; ++i) mtok32[i] = (int32_t)impl_->prefix_kv.mtp_kv_tokens[i];
-        if (!nc_write_all(fp, mtok32.data(), mtok32.size() * sizeof(int32_t), done, total_bytes, last_rep)) {
+        if (!nc_write_all(wf, mtok32.data(), mtok32.size() * sizeof(int32_t), done, total_bytes, last_rep)) {
             return fail_write(nc_write_err_kind(dst_path, total_bytes - done), "write_mtp_tokens_failed");
         }
     }
@@ -491,14 +743,14 @@ NcEngine::SessionResult NcEngine::save_session(const std::string& path) {
         const auto& dc = impl_->dsa_caches[(size_t)d];
         const bool disk_kv = (dc.disk_layer_id >= 0 && impl_->kv_disk && impl_->kv_disk->is_open());
         if (disk_kv) {
-            if (!nc_kv_disk_to_file(*impl_->kv_disk, dc.disk_layer_id, false, (int)ntok, kv_row_b, fp, stage, done, total_bytes, last_rep, io_err) ||
-                !nc_kv_disk_to_file(*impl_->kv_disk, dc.disk_layer_id, true,  (int)ntok, kv_row_b, fp, stage, done, total_bytes, last_rep, io_err) ||
-                !nc_dev_to_file(g.dev_id, g.stream, dc.idx_k_cache, idx_bytes, fp, stage, done, total_bytes, last_rep, io_err, cuda_err)) {
+            if (!nc_kv_disk_to_file(*impl_->kv_disk, dc.disk_layer_id, false, (int)ntok, kv_row_b, wf, stage, done, total_bytes, last_rep, io_err) ||
+                !nc_kv_disk_to_file(*impl_->kv_disk, dc.disk_layer_id, true,  (int)ntok, kv_row_b, wf, stage, done, total_bytes, last_rep, io_err) ||
+                !nc_dev_to_file(g.dev_id, g.stream, dc.idx_k_cache, idx_bytes, wf, stage, done, total_bytes, last_rep, io_err, cuda_err)) {
                 return fail_write(cuda_err ? "io" : nc_write_err_kind(dst_path, total_bytes - done), io_err);
             }
-        } else if (!nc_dev_to_file(g.dev_id, g.stream, dc.k_cache, kv_bytes, fp, stage, done, total_bytes, last_rep, io_err, cuda_err) ||
-                   !nc_dev_to_file(g.dev_id, g.stream, dc.v_cache, kv_bytes, fp, stage, done, total_bytes, last_rep, io_err, cuda_err) ||
-                   !nc_dev_to_file(g.dev_id, g.stream, dc.idx_k_cache, idx_bytes, fp, stage, done, total_bytes, last_rep, io_err, cuda_err)) {
+        } else if (!nc_dev_to_file(g.dev_id, g.stream, dc.k_cache, kv_bytes, wf, stage, done, total_bytes, last_rep, io_err, cuda_err) ||
+                   !nc_dev_to_file(g.dev_id, g.stream, dc.v_cache, kv_bytes, wf, stage, done, total_bytes, last_rep, io_err, cuda_err) ||
+                   !nc_dev_to_file(g.dev_id, g.stream, dc.idx_k_cache, idx_bytes, wf, stage, done, total_bytes, last_rep, io_err, cuda_err)) {
             return fail_write(cuda_err ? "io" : nc_write_err_kind(dst_path, total_bytes - done), io_err);
         }
     }
@@ -510,21 +762,21 @@ NcEngine::SessionResult NcEngine::save_session(const std::string& path) {
         const size_t midx_bytes = (size_t)mtp_pos * idx_row_b;
         const bool disk_kv = (mc.disk_layer_id >= 0 && impl_->kv_disk && impl_->kv_disk->is_open());
         if (disk_kv) {
-            if (!nc_kv_disk_to_file(*impl_->kv_disk, mc.disk_layer_id, false, (int)mtp_pos, kv_row_b, fp, stage, done, total_bytes, last_rep, io_err) ||
-                !nc_kv_disk_to_file(*impl_->kv_disk, mc.disk_layer_id, true,  (int)mtp_pos, kv_row_b, fp, stage, done, total_bytes, last_rep, io_err) ||
-                !nc_dev_to_file(gm.dev_id, gm.stream, mc.idx_k_cache, midx_bytes, fp, stage, done, total_bytes, last_rep, io_err, cuda_err)) {
+            if (!nc_kv_disk_to_file(*impl_->kv_disk, mc.disk_layer_id, false, (int)mtp_pos, kv_row_b, wf, stage, done, total_bytes, last_rep, io_err) ||
+                !nc_kv_disk_to_file(*impl_->kv_disk, mc.disk_layer_id, true,  (int)mtp_pos, kv_row_b, wf, stage, done, total_bytes, last_rep, io_err) ||
+                !nc_dev_to_file(gm.dev_id, gm.stream, mc.idx_k_cache, midx_bytes, wf, stage, done, total_bytes, last_rep, io_err, cuda_err)) {
                 return fail_write(cuda_err ? "io" : nc_write_err_kind(dst_path, total_bytes - done), io_err);
             }
-        } else if (!nc_dev_to_file(gm.dev_id, gm.stream, mc.k_cache, mkv_bytes, fp, stage, done, total_bytes, last_rep, io_err, cuda_err) ||
-                   !nc_dev_to_file(gm.dev_id, gm.stream, mc.v_cache, mkv_bytes, fp, stage, done, total_bytes, last_rep, io_err, cuda_err) ||
-                   !nc_dev_to_file(gm.dev_id, gm.stream, mc.idx_k_cache, midx_bytes, fp, stage, done, total_bytes, last_rep, io_err, cuda_err)) {
+        } else if (!nc_dev_to_file(gm.dev_id, gm.stream, mc.k_cache, mkv_bytes, wf, stage, done, total_bytes, last_rep, io_err, cuda_err) ||
+                   !nc_dev_to_file(gm.dev_id, gm.stream, mc.v_cache, mkv_bytes, wf, stage, done, total_bytes, last_rep, io_err, cuda_err) ||
+                   !nc_dev_to_file(gm.dev_id, gm.stream, mc.idx_k_cache, midx_bytes, wf, stage, done, total_bytes, last_rep, io_err, cuda_err)) {
             return fail_write(cuda_err ? "io" : nc_write_err_kind(dst_path, total_bytes - done), io_err);
         }
     }
 
     for (const auto* cp : uniq_cks) {
         const uint32_t ck_meta[2] = {(uint32_t)cp->pos, save_mtp ? (uint32_t)std::max(0, cp->mtp_pos) : 0u};
-        if (!nc_write_all(fp, ck_meta, sizeof(ck_meta), done, total_bytes, last_rep)) {
+        if (!nc_write_all(wf, ck_meta, sizeof(ck_meta), done, total_bytes, last_rep)) {
             return fail_write(nc_write_err_kind(dst_path, total_bytes - done), "write_ckpt_meta_failed");
         }
         for (int gi = 0; gi < cfg_.num_gdp_layers; ++gi) {
@@ -533,22 +785,20 @@ NcEngine::SessionResult NcEngine::save_session(const std::string& path) {
                 snap.v_conv.size() != v_bytes || snap.ssm.size() != s_bytes) {
                 return fail_write("io", "ckpt_gdp_size_mismatch");
             }
-            if (!nc_write_all(fp, snap.q_conv.data(), q_bytes, done, total_bytes, last_rep) ||
-                !nc_write_all(fp, snap.k_conv.data(), k_bytes, done, total_bytes, last_rep) ||
-                !nc_write_all(fp, snap.v_conv.data(), v_bytes, done, total_bytes, last_rep) ||
-                !nc_write_all(fp, snap.ssm.data(), s_bytes, done, total_bytes, last_rep)) {
+            if (!nc_write_all(wf, snap.q_conv.data(), q_bytes, done, total_bytes, last_rep) ||
+                !nc_write_all(wf, snap.k_conv.data(), k_bytes, done, total_bytes, last_rep) ||
+                !nc_write_all(wf, snap.v_conv.data(), v_bytes, done, total_bytes, last_rep) ||
+                !nc_write_all(wf, snap.ssm.data(), s_bytes, done, total_bytes, last_rep)) {
                 return fail_write(nc_write_err_kind(dst_path, total_bytes - done), "write_ckpt_gdp_failed");
             }
         }
-        if (!nc_write_all(fp, cp->saved_last_h.data(), (size_t)cfg_.dim * 2, done, total_bytes, last_rep)) {
+        if (!nc_write_all(wf, cp->saved_last_h.data(), (size_t)cfg_.dim * 2, done, total_bytes, last_rep)) {
             return fail_write(nc_write_err_kind(dst_path, total_bytes - done), "write_ckpt_lasth_failed");
         }
     }
 
-    const bool flush_ok = (std::fflush(fp) == 0);
-    const bool close_ok = (std::fclose(fp) == 0);
-    fp = nullptr;
-    if (!flush_ok || !close_ok || done != total_bytes) {
+    const bool finish_ok = wf.finish();
+    if (!finish_ok || done != total_bytes) {
         return fail_write(nc_write_err_kind(dst_path, 4096), "flush_or_close_failed");
     }
 
@@ -592,13 +842,13 @@ NcEngine::SessionResult NcEngine::restore_session(const std::string& path) {
     const uint64_t file_size = std::filesystem::file_size(src_path, ec);
     if (ec || file_size < sizeof(NcEngineSessionHeader)) return fail("invalid", "file_truncated");
 
-    std::FILE* fp = std::fopen(src_path.string().c_str(), "rb");
-    if (!fp) return fail("io", "open_failed");
-    auto close_only = [&]() { if (fp) { std::fclose(fp); fp = nullptr; } };
+    NcSessionReader rf;
+    if (!rf.open(src_path.string(), file_size)) return fail("io", "open_failed");
+    auto close_only = [&]() { rf.close(); };
 
     uint64_t done = 0, last_rep = 0;
     NcEngineSessionHeader hdr{};
-    if (!nc_read_all(fp, &hdr, sizeof(hdr), done, file_size, last_rep)) {
+    if (!nc_read_all(rf, &hdr, sizeof(hdr), done, file_size, last_rep)) {
         close_only();
         return fail("io", "read_header_failed");
     }
@@ -652,7 +902,7 @@ NcEngine::SessionResult NcEngine::restore_session(const std::string& path) {
 
     // Read & validate token IDs BEFORE touching GPU state.
     std::vector<int32_t> tok32(hdr.ntok);
-    if (!nc_read_all(fp, tok32.data(), tok32.size() * sizeof(int32_t), done, file_size, last_rep)) {
+    if (!nc_read_all(rf, tok32.data(), tok32.size() * sizeof(int32_t), done, file_size, last_rep)) {
         close_only();
         return fail("io", "read_tokens_failed");
     }
@@ -670,7 +920,7 @@ NcEngine::SessionResult NcEngine::restore_session(const std::string& path) {
     if (file_has_mtp) {
         if (restore_mtp) {
             std::vector<int32_t> mtok32(hdr.mtp_pos);
-            if (!nc_read_all(fp, mtok32.data(), mtok32.size() * sizeof(int32_t), done, file_size, last_rep)) {
+            if (!nc_read_all(rf, mtok32.data(), mtok32.size() * sizeof(int32_t), done, file_size, last_rep)) {
                 close_only();
                 return fail("io", "read_mtp_tokens_failed");
             }
@@ -678,7 +928,7 @@ NcEngine::SessionResult NcEngine::restore_session(const std::string& path) {
             for (uint32_t i = 0; i < hdr.mtp_pos; ++i) mtp_tokens[i] = (int)mtok32[i];
         } else {
             const uint64_t skip = (uint64_t)hdr.mtp_pos * sizeof(int32_t);
-            if (nc_fseek64(fp, (int64_t)skip, SEEK_CUR) != 0) {
+            if (!rf.seek_cur((int64_t)skip)) {
                 close_only();
                 return fail("io", "seek_mtp_tokens_failed");
             }
@@ -722,13 +972,13 @@ NcEngine::SessionResult NcEngine::restore_session(const std::string& path) {
         auto& dc = impl_->dsa_caches[(size_t)d];
         const bool disk_kv = (dc.disk_layer_id >= 0 && impl_->kv_disk && impl_->kv_disk->is_open());
         if (disk_kv) {
-            if (!nc_file_to_kv_disk(*impl_->kv_disk, g.dev_id, g.stream, dc, (int)hdr.ntok, kv_row_b, fp, done, file_size, last_rep, io_err) ||
-                !nc_file_to_dev(g.dev_id, g.stream, fp, dc.idx_k_cache, idx_bytes, stage, done, file_size, last_rep, io_err)) {
+            if (!nc_file_to_kv_disk(*impl_->kv_disk, g.dev_id, g.stream, dc, (int)hdr.ntok, kv_row_b, rf, done, file_size, last_rep, io_err) ||
+                !nc_file_to_dev(g.dev_id, g.stream, rf, dc.idx_k_cache, idx_bytes, stage, done, file_size, last_rep, io_err)) {
                 return abort_dirty("io", io_err);
             }
-        } else if (!nc_file_to_dev(g.dev_id, g.stream, fp, dc.k_cache, kv_bytes, stage, done, file_size, last_rep, io_err) ||
-                   !nc_file_to_dev(g.dev_id, g.stream, fp, dc.v_cache, kv_bytes, stage, done, file_size, last_rep, io_err) ||
-                   !nc_file_to_dev(g.dev_id, g.stream, fp, dc.idx_k_cache, idx_bytes, stage, done, file_size, last_rep, io_err)) {
+        } else if (!nc_file_to_dev(g.dev_id, g.stream, rf, dc.k_cache, kv_bytes, stage, done, file_size, last_rep, io_err) ||
+                   !nc_file_to_dev(g.dev_id, g.stream, rf, dc.v_cache, kv_bytes, stage, done, file_size, last_rep, io_err) ||
+                   !nc_file_to_dev(g.dev_id, g.stream, rf, dc.idx_k_cache, idx_bytes, stage, done, file_size, last_rep, io_err)) {
             return abort_dirty("io", io_err);
         }
     }
@@ -741,18 +991,18 @@ NcEngine::SessionResult NcEngine::restore_session(const std::string& path) {
             const size_t midx_bytes = (size_t)hdr.mtp_pos * idx_row_b;
             const bool disk_kv = (mc.disk_layer_id >= 0 && impl_->kv_disk && impl_->kv_disk->is_open());
             if (disk_kv) {
-                if (!nc_file_to_kv_disk(*impl_->kv_disk, gm.dev_id, gm.stream, mc, (int)hdr.mtp_pos, kv_row_b, fp, done, file_size, last_rep, io_err) ||
-                    !nc_file_to_dev(gm.dev_id, gm.stream, fp, mc.idx_k_cache, midx_bytes, stage, done, file_size, last_rep, io_err)) {
+                if (!nc_file_to_kv_disk(*impl_->kv_disk, gm.dev_id, gm.stream, mc, (int)hdr.mtp_pos, kv_row_b, rf, done, file_size, last_rep, io_err) ||
+                    !nc_file_to_dev(gm.dev_id, gm.stream, rf, mc.idx_k_cache, midx_bytes, stage, done, file_size, last_rep, io_err)) {
                     return abort_dirty("io", io_err);
                 }
-            } else if (!nc_file_to_dev(gm.dev_id, gm.stream, fp, mc.k_cache, mkv_bytes, stage, done, file_size, last_rep, io_err) ||
-                       !nc_file_to_dev(gm.dev_id, gm.stream, fp, mc.v_cache, mkv_bytes, stage, done, file_size, last_rep, io_err) ||
-                       !nc_file_to_dev(gm.dev_id, gm.stream, fp, mc.idx_k_cache, midx_bytes, stage, done, file_size, last_rep, io_err)) {
+            } else if (!nc_file_to_dev(gm.dev_id, gm.stream, rf, mc.k_cache, mkv_bytes, stage, done, file_size, last_rep, io_err) ||
+                       !nc_file_to_dev(gm.dev_id, gm.stream, rf, mc.v_cache, mkv_bytes, stage, done, file_size, last_rep, io_err) ||
+                       !nc_file_to_dev(gm.dev_id, gm.stream, rf, mc.idx_k_cache, midx_bytes, stage, done, file_size, last_rep, io_err)) {
                 return abort_dirty("io", io_err);
             }
         } else {
             const uint64_t skip = (uint64_t)hdr.mtp_pos * kv_tok_bytes;
-            if (nc_fseek64(fp, (int64_t)skip, SEEK_CUR) != 0) return abort_dirty("io", "seek_mtp_kv_failed");
+            if (!rf.seek_cur((int64_t)skip)) return abort_dirty("io", "seek_mtp_kv_failed");
             done += skip;
         }
     }
@@ -770,7 +1020,7 @@ NcEngine::SessionResult NcEngine::restore_session(const std::string& path) {
     uint32_t prev_pos = 0;
     for (uint32_t ci = 0; ci < hdr.n_ckpts; ++ci) {
         uint32_t ck_meta[2] = {0, 0};
-        if (!nc_read_all(fp, ck_meta, sizeof(ck_meta), done, file_size, last_rep)) {
+        if (!nc_read_all(rf, ck_meta, sizeof(ck_meta), done, file_size, last_rep)) {
             return abort_dirty("io", "read_ckpt_meta_failed");
         }
         const uint32_t ck_pos = ck_meta[0];
@@ -784,7 +1034,7 @@ NcEngine::SessionResult NcEngine::restore_session(const std::string& path) {
         prev_pos = ck_pos;
         if (!should_keep(ci)) {
             const uint64_t skip = ckpt_gdp_bytes + (uint64_t)cfg_.dim * 2;
-            if (nc_fseek64(fp, (int64_t)skip, SEEK_CUR) != 0) return abort_dirty("io", "seek_ckpt_failed");
+            if (!rf.seek_cur((int64_t)skip)) return abort_dirty("io", "seek_ckpt_failed");
             done += skip;
             continue;
         }
@@ -803,15 +1053,15 @@ NcEngine::SessionResult NcEngine::restore_session(const std::string& path) {
             snap.k_conv.resize(k_bytes);
             snap.v_conv.resize(v_bytes);
             snap.ssm.resize(s_bytes);
-            if (!nc_read_all(fp, snap.q_conv.data(), q_bytes, done, file_size, last_rep) ||
-                !nc_read_all(fp, snap.k_conv.data(), k_bytes, done, file_size, last_rep) ||
-                !nc_read_all(fp, snap.v_conv.data(), v_bytes, done, file_size, last_rep) ||
-                !nc_read_all(fp, snap.ssm.data(), s_bytes, done, file_size, last_rep)) {
+            if (!nc_read_all(rf, snap.q_conv.data(), q_bytes, done, file_size, last_rep) ||
+                !nc_read_all(rf, snap.k_conv.data(), k_bytes, done, file_size, last_rep) ||
+                !nc_read_all(rf, snap.v_conv.data(), v_bytes, done, file_size, last_rep) ||
+                !nc_read_all(rf, snap.ssm.data(), s_bytes, done, file_size, last_rep)) {
                 return abort_dirty("io", "read_ckpt_gdp_failed");
             }
         }
         cp.saved_last_h.resize((size_t)cfg_.dim);
-        if (!nc_read_all(fp, cp.saved_last_h.data(), (size_t)cfg_.dim * 2, done, file_size, last_rep)) {
+        if (!nc_read_all(rf, cp.saved_last_h.data(), (size_t)cfg_.dim * 2, done, file_size, last_rep)) {
             return abort_dirty("io", "read_ckpt_lasth_failed");
         }
         // Re-pin Tekken v15 system/tools/settings root checkpoints after RESTORE so spread eviction keeps them.
@@ -822,7 +1072,7 @@ NcEngine::SessionResult NcEngine::restore_session(const std::string& path) {
         cks_new.push_back(std::move(cp));
     }
 
-    const int64_t end_pos = nc_ftell64(fp);
+    const int64_t end_pos = rf.tell();
     close_only();
     if (cks_new.empty() || cks_new.back().pos != (int)hdr.ntok || end_pos != (int64_t)file_size) {
         return abort_dirty("invalid", "ckpt_tail_mismatch");

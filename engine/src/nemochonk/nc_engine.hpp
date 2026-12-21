@@ -73,6 +73,8 @@ struct NcStats {
     uint64_t elastic_returns = 0;
     uint64_t kv_gpu_hits = 0;
     uint64_t kv_disk_misses = 0;
+    uint64_t kv_ram_hits = 0;
+    uint64_t kv_ram_lookups = 0;
     uint64_t kv_disk_pages_read = 0;
     uint64_t kv_disk_pages_written = 0;
     double   kv_disk_read_ms = 0.0;
@@ -83,7 +85,7 @@ struct NcStats {
         mtp_drafted = mtp_accepted = mtp_steps = 0;
         lookup_drafted = lookup_accepted = lookup_steps = 0;
         elastic_borrows = elastic_returns = 0;
-        kv_gpu_hits = kv_disk_misses = kv_disk_pages_read = kv_disk_pages_written = 0;
+        kv_gpu_hits = kv_disk_misses = kv_ram_hits = kv_ram_lookups = kv_disk_pages_read = kv_disk_pages_written = 0;
         kv_disk_read_ms = kv_disk_write_ms = 0.0;
     }
 };

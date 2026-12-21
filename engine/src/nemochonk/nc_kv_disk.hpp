@@ -34,6 +34,11 @@ public:
     static constexpr size_t kPageBytes      = 4096;
     static constexpr size_t kWriteBufPages  = 512;   // 2 MiB aligned sequential write buffer
     static constexpr size_t kReadBatchPages = 2048;  // 8 MiB aligned batched io_uring read buffer
+    static constexpr size_t kRamCacheMiB    = 256;   // Fixed 256 MiB host-RAM 4 KiB page cache (zero OS cache / swap)
+    static constexpr size_t kRamCacheWays   = 4;     // 4-way set-associative true LRU
+    static constexpr size_t kRamCachePages  = (kRamCacheMiB << 20) / kPageBytes;   // 65,536 pages
+    static constexpr size_t kRamCacheSets   = kRamCachePages / kRamCacheWays;      // 16,384 sets
+    static constexpr uint64_t kInvalidTag   = ~uint64_t(0);
     static constexpr uint32_t kRingEntries  = 256;
     static constexpr size_t kMaxInFlight    = 128;
 
@@ -96,6 +101,14 @@ public:
             close();
             return false;
         }
+        // Fixed 256 MiB host-RAM 4 KiB page cache for hot sparse KV pages (strictly capped; zero OS page cache).
+        if (alloc_aligned(ram_cache_buf_, kRamCachePages * kPageBytes)) {
+            cache_sets_.resize(kRamCacheSets);
+            cache_clear();
+        } else {
+            ram_cache_buf_ = nullptr;
+            cache_sets_.clear();
+        }
 
         layers_.resize((size_t)n_layers_);
         for (int l = 0; l < n_layers_; ++l) {
@@ -130,9 +143,11 @@ public:
             l.tail_dirty = false;
         }
         layers_.clear();
-        if (write_buf_) { std::free(write_buf_); write_buf_ = nullptr; }
-        if (read_buf_)  { std::free(read_buf_);  read_buf_  = nullptr; }
-        if (fd_ >= 0)   { ::close(fd_); fd_ = -1; }
+        if (write_buf_)     { std::free(write_buf_);     write_buf_     = nullptr; }
+        if (read_buf_)      { std::free(read_buf_);      read_buf_      = nullptr; }
+        if (ram_cache_buf_) { std::free(ram_cache_buf_); ram_cache_buf_ = nullptr; }
+        cache_sets_.clear();
+        if (fd_ >= 0)       { ::close(fd_); fd_ = -1; }
 #endif
         n_layers_ = 0;
         max_ctx_ = 0;
@@ -145,6 +160,7 @@ public:
             l.tail_dirty = false;
             std::fill(l.page_on_disk.begin(), l.page_on_disk.end(), 0u);
         }
+        cache_clear();
     }
 
     bool is_open() const {
@@ -156,6 +172,7 @@ public:
     }
     bool direct_io() const { return direct_io_; }
     bool using_io_uring() const { return ring_ready_; }
+    size_t ram_cache_mib() const { return ram_cache_buf_ ? kRamCacheMiB : 0; }
     int toks_per_page() const { return toks_per_page_; }
     int n_layers() const { return n_layers_; }
     int max_ctx() const { return max_ctx_; }
@@ -189,7 +206,11 @@ public:
                 if (p0 != L.tail_page_idx) {
                     if (!flush_tail_page(layer, L, pages_written, err)) return false;
                     if (s0 > 0 && page_is_on_disk(L, p0)) {
-                        if (!pread_page_aligned(layer, p0, L.tail_page, err)) return false;
+                        if (const uint8_t* cached = cache_lookup(layer, (uint32_t)p0)) {
+                            std::memcpy(L.tail_page, cached, kPageBytes);
+                        } else if (!pread_page_aligned(layer, p0, L.tail_page, err)) {
+                            return false;
+                        }
                     } else {
                         std::memset(L.tail_page, 0, kPageBytes);
                     }
@@ -203,6 +224,7 @@ public:
                              src_v + (size_t)(cur_t + i) * kv_row_b_);
                 }
                 L.tail_dirty = true;
+                cache_invalidate(layer, (uint32_t)p0);
                 cur_t += take;
                 cur_pos += take;
                 // If more tokens follow (moving to p0 + 1), flush p0 now so middle pages stay clean.
@@ -248,7 +270,10 @@ public:
             }
             const uint64_t off = page_file_off(layer, p_start);
             if (!pwrite_all(write_buf_, total_bytes, off, err)) return false;
-            for (int bp = 0; bp < batch; ++bp) mark_page_on_disk(L, p_start + bp);
+            for (int bp = 0; bp < batch; ++bp) {
+                mark_page_on_disk(L, p_start + bp);
+                cache_invalidate(layer, (uint32_t)(p_start + bp));
+            }
             pages_written += (uint64_t)batch;
             cur_pos += batch * toks_per_page_;
         }
@@ -270,6 +295,7 @@ public:
                          src_v + (size_t)(cur_t + s) * kv_row_b_);
             }
             L.tail_dirty = true;
+            cache_invalidate(layer, (uint32_t)p_tail);
         }
 
         if (out_pages_written) *out_pages_written += pages_written;
@@ -286,12 +312,13 @@ public:
     }
 
     // Gather `n_toks` sparse token IDs into contiguous K and V output arrays (`dst_k`, `dst_v`, each `n_toks * kv_row_b_`).
-    // Deduplicates multiple tokens sharing the same 4 KiB page and reads all missed pages via batched io_uring + O_DIRECT.
+    // Checks the fixed 256 MiB 4 KiB host-RAM page cache first, then deduplicates and reads missed pages via batched io_uring + O_DIRECT.
     bool gather_tokens(int layer,
                        const int32_t* tok_ids, int n_toks,
                        uint8_t* dst_k, uint8_t* dst_v,
                        uint64_t* out_pages_read, double* out_read_ms,
-                       std::string& err) {
+                       std::string& err,
+                       uint64_t* out_ram_hits = nullptr) {
         if (n_toks <= 0) return true;
 #if defined(__linux__)
         if (fd_ < 0 || layer < 0 || layer >= n_layers_) {
@@ -302,6 +329,9 @@ public:
         const auto& L = layers_[(size_t)layer];
 
         reqs_.clear();
+        int last_hit_p = -1;
+        const uint8_t* last_hit_ptr = nullptr;
+        uint64_t ram_hits = 0;
         for (int i = 0; i < n_toks; ++i) {
             const int tok = tok_ids[i];
             const int p = tok / toks_per_page_;
@@ -310,6 +340,19 @@ public:
                 unpack_tok(L.tail_page, s,
                            dst_k + (size_t)i * kv_row_b_,
                            dst_v + (size_t)i * kv_row_b_);
+                ram_hits++;
+            } else if (p == last_hit_p && last_hit_ptr) {
+                unpack_tok(last_hit_ptr, s,
+                           dst_k + (size_t)i * kv_row_b_,
+                           dst_v + (size_t)i * kv_row_b_);
+                ram_hits++;
+            } else if (const uint8_t* cached = cache_lookup(layer, (uint32_t)p)) {
+                last_hit_p = p;
+                last_hit_ptr = cached;
+                unpack_tok(cached, s,
+                           dst_k + (size_t)i * kv_row_b_,
+                           dst_v + (size_t)i * kv_row_b_);
+                ram_hits++;
             } else {
                 // Pack (page, slot, dst_idx): page in bits [24..63], slot in [16..23], dst_idx in [0..15]
                 const uint64_t key = ((uint64_t)(uint32_t)p << 24)
@@ -318,7 +361,14 @@ public:
                 reqs_.push_back(key);
             }
         }
-        if (reqs_.empty()) return true;
+        if (out_ram_hits) *out_ram_hits += ram_hits;
+        if (reqs_.empty()) {
+            if (out_read_ms) {
+                *out_read_ms += std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - t0).count();
+            }
+            return true;
+        }
 
         std::sort(reqs_.begin(), reqs_.end());
         uniq_pages_.clear();
@@ -344,6 +394,7 @@ public:
             for (size_t bi = 0; bi < batch_n; ++bi) {
                 const uint8_t* page_ptr = read_buf_ + bi * kPageBytes;
                 const auto& up = uniq_pages_[batch_off + bi];
+                cache_insert(layer, up.page, page_ptr);
                 for (uint32_t r = up.req_begin; r < up.req_end; ++r) {
                     const uint64_t key = reqs_[r];
                     const int s = (int)((key >> 16) & 0xFFu);
@@ -362,7 +413,7 @@ public:
         }
         return true;
 #else
-        (void)layer; (void)tok_ids; (void)dst_k; (void)dst_v; (void)out_pages_read; (void)out_read_ms;
+        (void)layer; (void)tok_ids; (void)dst_k; (void)dst_v; (void)out_pages_read; (void)out_read_ms; (void)out_ram_hits;
         err = "NcKvDiskStore::gather_tokens: unsupported platform";
         return false;
 #endif
@@ -439,6 +490,107 @@ private:
         uint32_t req_begin;
         uint32_t req_end;
     };
+
+    struct CacheSet {
+        uint64_t tag[kRamCacheWays];
+        uint8_t  rank[kRamCacheWays];  // permutation of 0..3 (0 = MRU, 3 = LRU)
+    };
+
+    static inline uint64_t cache_key(int layer, uint32_t page) {
+        return ((uint64_t)(uint32_t)layer << 32) | (uint64_t)page;
+    }
+
+    static inline size_t cache_set_idx(int layer, uint32_t page) {
+        uint64_t h = ((uint64_t)(uint32_t)layer * 0x9E3779B97F4A7C15ull) ^ (uint64_t)page;
+        h ^= h >> 16;
+        h *= 0x85EBCA6B85EBCA6Bull;
+        h ^= h >> 13;
+        return (size_t)(h & (kRamCacheSets - 1u));
+    }
+
+    static inline void cache_promote(CacheSet& cs, size_t w) {
+        const uint8_t old_r = cs.rank[w];
+        if (old_r == 0) return;
+        for (size_t j = 0; j < kRamCacheWays; ++j) {
+            if (cs.rank[j] < old_r) cs.rank[j]++;
+        }
+        cs.rank[w] = 0;
+    }
+
+    void cache_clear() {
+        for (auto& cs : cache_sets_) {
+            for (size_t w = 0; w < kRamCacheWays; ++w) {
+                cs.tag[w] = kInvalidTag;
+                cs.rank[w] = (uint8_t)w;
+            }
+        }
+    }
+
+    inline const uint8_t* cache_lookup(int layer, uint32_t page) {
+        if (!ram_cache_buf_ || cache_sets_.empty()) return nullptr;
+        const size_t si = cache_set_idx(layer, page);
+        const uint64_t key = cache_key(layer, page);
+        CacheSet& cs = cache_sets_[si];
+        for (size_t w = 0; w < kRamCacheWays; ++w) {
+            if (cs.tag[w] == key) {
+                cache_promote(cs, w);
+                return ram_cache_buf_ + ((si * kRamCacheWays + w) * kPageBytes);
+            }
+        }
+        return nullptr;
+    }
+
+    inline void cache_insert(int layer, uint32_t page, const uint8_t* page_data) {
+        if (!ram_cache_buf_ || cache_sets_.empty()) return;
+        const size_t si = cache_set_idx(layer, page);
+        const uint64_t key = cache_key(layer, page);
+        CacheSet& cs = cache_sets_[si];
+        size_t victim = 0;
+        bool found = false;
+        for (size_t w = 0; w < kRamCacheWays; ++w) {
+            if (cs.tag[w] == key) { victim = w; found = true; break; }
+        }
+        if (!found) {
+            for (size_t w = 0; w < kRamCacheWays; ++w) {
+                if (cs.tag[w] == kInvalidTag) { victim = w; found = true; break; }
+            }
+        }
+        if (!found) {
+            for (size_t w = 0; w < kRamCacheWays; ++w) {
+                if (cs.rank[w] == kRamCacheWays - 1u) { victim = w; break; }
+            }
+        }
+        cs.tag[victim] = key;
+        std::memcpy(ram_cache_buf_ + ((si * kRamCacheWays + victim) * kPageBytes), page_data, kPageBytes);
+        cache_promote(cs, victim);
+    }
+
+    inline void cache_invalidate(int layer, uint32_t page) {
+        if (!ram_cache_buf_ || cache_sets_.empty()) return;
+        const size_t si = cache_set_idx(layer, page);
+        const uint64_t key = cache_key(layer, page);
+        CacheSet& cs = cache_sets_[si];
+        for (size_t w = 0; w < kRamCacheWays; ++w) {
+            if (cs.tag[w] == key) {
+                cs.tag[w] = kInvalidTag;
+                return;
+            }
+        }
+    }
+
+    inline void cache_update_if_present(int layer, uint32_t page, const uint8_t* page_data) {
+        if (!ram_cache_buf_ || cache_sets_.empty()) return;
+        const size_t si = cache_set_idx(layer, page);
+        const uint64_t key = cache_key(layer, page);
+        CacheSet& cs = cache_sets_[si];
+        for (size_t w = 0; w < kRamCacheWays; ++w) {
+            if (cs.tag[w] == key) {
+                std::memcpy(ram_cache_buf_ + ((si * kRamCacheWays + w) * kPageBytes), page_data, kPageBytes);
+                cache_promote(cs, w);
+                return;
+            }
+        }
+    }
 
     inline uint64_t page_file_off(int layer, int page_idx) const {
         return ((uint64_t)layer * (uint64_t)pages_per_layer_ + (uint64_t)page_idx) * kPageBytes;
@@ -527,6 +679,7 @@ private:
             return false;
         }
         mark_page_on_disk(L, L.tail_page_idx);
+        cache_update_if_present(layer, (uint32_t)L.tail_page_idx, L.tail_page);
         L.tail_dirty = false;
         pages_written++;
         return true;
@@ -710,6 +863,8 @@ private:
     size_t tok_bytes_ = 1024;
     uint8_t* write_buf_ = nullptr;
     uint8_t* read_buf_ = nullptr;
+    uint8_t* ram_cache_buf_ = nullptr;
+    std::vector<CacheSet> cache_sets_;
     std::vector<LayerState> layers_;
     std::vector<uint64_t> reqs_;
     std::vector<UniqPage> uniq_pages_;

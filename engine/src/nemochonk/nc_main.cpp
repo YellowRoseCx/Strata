@@ -682,11 +682,24 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                     std::chrono::steady_clock::now() - t0).count();
             }
 
-            if (!stopped_prefill && eng.cur_pos() >= 16) {
+            if (eng.cur_pos() >= 16) {
                 eng.save_prefix_checkpoint(false);
             }
             if (stopped_prefill) {
                 const auto& pst = eng.stats();
+                const int cur_done = eng.cur_pos();
+                const int read_done = std::max(0, cur_done - reused);
+                const double pp_tps = (pp_ms > 1e-6 && read_done > 0) ? ((double)read_done * 1000.0 / pp_ms) : 0.0;
+                const auto ckpts = eng.checkpoint_positions();
+                std::fprintf(stderr, "strata serve: prompt %zu tokens = %d reused + %d read in %.0f ms (%.1f tok/s), "
+                             "stopped at %d, %zu checkpoints [",
+                             effective_prompt_tokens, reused, read_done, pp_ms, pp_tps,
+                             cur_done, ckpts.size());
+                for (size_t ci = 0; ci < ckpts.size(); ++ci) {
+                    std::fprintf(stderr, "%s%d", ci ? ", " : "", ckpts[ci]);
+                }
+                std::fprintf(stderr, "]\n");
+                std::fflush(stderr);
                 std::printf("DONE 0 %zu %.2f 0.00 stopped 0 0 %d %llu %llu\n",
                             effective_prompt_tokens, pp_ms, reused,
                             (unsigned long long)(pst.vram_expert_hits + pst.peer_expert_hits),
@@ -825,8 +838,10 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
             if (st.kv_gpu_hits > 0 || st.kv_disk_misses > 0 || st.kv_disk_pages_read > 0) {
                 const uint64_t kv_tot = st.kv_gpu_hits + st.kv_disk_misses;
                 const double kv_hit = kv_tot > 0 ? (100.0 * (double)st.kv_gpu_hits / (double)kv_tot) : 100.0;
-                std::fprintf(stderr, "strata serve: KV disk: %.1f%% VRAM ring hit (%llu/%llu), read %llu pages (%.1f ms), write %llu pages (%.1f ms)\n",
+                const double ram_hit = st.kv_ram_lookups > 0 ? (100.0 * (double)st.kv_ram_hits / (double)st.kv_ram_lookups) : 0.0;
+                std::fprintf(stderr, "strata serve: KV disk: %.1f%% VRAM ring hit (%llu/%llu), %.1f%% RAM cache hit (%llu/%llu), read %llu pages (%.1f ms), write %llu pages (%.1f ms)\n",
                              kv_hit, (unsigned long long)st.kv_gpu_hits, (unsigned long long)kv_tot,
+                             ram_hit, (unsigned long long)st.kv_ram_hits, (unsigned long long)st.kv_ram_lookups,
                              (unsigned long long)st.kv_disk_pages_read, st.kv_disk_read_ms,
                              (unsigned long long)st.kv_disk_pages_written, st.kv_disk_write_ms);
             }
@@ -1132,8 +1147,10 @@ int main(int argc, char** argv) {
     if (st.kv_gpu_hits > 0 || st.kv_disk_misses > 0 || st.kv_disk_pages_read > 0 || st.kv_disk_pages_written > 0) {
         const uint64_t kv_tot = st.kv_gpu_hits + st.kv_disk_misses;
         const double kv_hit_pct = kv_tot > 0 ? (100.0 * (double)st.kv_gpu_hits / (double)kv_tot) : 100.0;
-        std::fprintf(stderr, "[nc] KV disk (tg): gpu_hits=%.1f%% (%llu/%llu) | disk_read=%llu pages (%.2f ms) | disk_write=%llu pages (%.2f ms)\n",
+        const double ram_hit_pct = st.kv_ram_lookups > 0 ? (100.0 * (double)st.kv_ram_hits / (double)st.kv_ram_lookups) : 0.0;
+        std::fprintf(stderr, "[nc] KV disk (tg): gpu_hits=%.1f%% (%llu/%llu) | ram_hits=%.1f%% (%llu/%llu) | disk_read=%llu pages (%.2f ms) | disk_write=%llu pages (%.2f ms)\n",
                      kv_hit_pct, (unsigned long long)st.kv_gpu_hits, (unsigned long long)kv_tot,
+                     ram_hit_pct, (unsigned long long)st.kv_ram_hits, (unsigned long long)st.kv_ram_lookups,
                      (unsigned long long)st.kv_disk_pages_read, st.kv_disk_read_ms,
                      (unsigned long long)st.kv_disk_pages_written, st.kv_disk_write_ms);
     }
@@ -1311,8 +1328,10 @@ int main(int argc, char** argv) {
     if (st.kv_gpu_hits > 0 || st.kv_disk_misses > 0 || st.kv_disk_pages_read > 0 || st.kv_disk_pages_written > 0) {
         const uint64_t kv_tot = st.kv_gpu_hits + st.kv_disk_misses;
         const double kv_hit_pct = kv_tot > 0 ? (100.0 * (double)st.kv_gpu_hits / (double)kv_tot) : 100.0;
-        std::fprintf(stderr, "[nc] KV disk (tg): gpu_hits=%.1f%% (%llu/%llu) | disk_read=%llu pages (%.2f ms) | disk_write=%llu pages (%.2f ms)\n",
+        const double ram_hit_pct = st.kv_ram_lookups > 0 ? (100.0 * (double)st.kv_ram_hits / (double)st.kv_ram_lookups) : 0.0;
+        std::fprintf(stderr, "[nc] KV disk (tg): gpu_hits=%.1f%% (%llu/%llu) | ram_hits=%.1f%% (%llu/%llu) | disk_read=%llu pages (%.2f ms) | disk_write=%llu pages (%.2f ms)\n",
                      kv_hit_pct, (unsigned long long)st.kv_gpu_hits, (unsigned long long)kv_tot,
+                     ram_hit_pct, (unsigned long long)st.kv_ram_hits, (unsigned long long)st.kv_ram_lookups,
                      (unsigned long long)st.kv_disk_pages_read, st.kv_disk_read_ms,
                      (unsigned long long)st.kv_disk_pages_written, st.kv_disk_write_ms);
     }
