@@ -1,5 +1,5 @@
 // engine/src/nemochonk/nc_rdna2_mxfp4.cuh
-// Native RDNA2 (gfx1030 / RX 6800 XT, wave32) INT8 sdot4 (v_dot4_i32_i8) MXFP4 MoE Kernels
+// Native RDNA2 (gfx1030 / RX 6800 XT, wave32) INT8 sdot4 (v_dot4_i32_i8) MXFP4 MoE Kernels by YellowRoseCx
 // Adapted from verified pure-sdot4 64x32 bk128 SK4 256t 8x4 MMQ + 1x GEMV for Strata's 16B-aligned SoA OCP MXFP4.
 // Included inside namespace strata::nemochonk in nc_kernels.cu after d_clamped_relu2 / nc_bf16_to_f32_dev / nc_f32_to_bf16_dev.
 #pragma once

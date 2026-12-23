@@ -1927,6 +1927,775 @@ static bool test_dsa_indexer_tc_parity() {
     return pass;
 }
 
+// ---- Opt-in --idx-kv int8 (FWHT-128 + per-row INT8 DSA indexer) ----
+static void idx_cpu_fwht128(float* v) {
+    for (int len = 1; len < 128; len <<= 1) {
+        for (int i = 0; i < 128; i += len << 1) {
+            for (int j = i; j < i + len; ++j) {
+                const float a = v[j], b = v[j + len];
+                v[j] = a + b; v[j + len] = a - b;
+            }
+        }
+    }
+    for (int i = 0; i < 128; ++i) v[i] *= 0.08838834764831845f;
+}
+
+static float idx_cpu_quant_row(const float* v, int8_t* q) {
+    float m = 0.0f;
+    for (int i = 0; i < 128; ++i) m = std::max(m, std::fabs(v[i]));
+    const float inv = (m > 0.0f) ? (127.0f / m) : 0.0f;
+    for (int i = 0; i < 128; ++i) {
+        int x = (int)std::nearbyint(v[i] * inv);
+        q[i] = (int8_t)std::max(-127, std::min(127, x));
+    }
+    return m * (1.0f / 127.0f);
+}
+
+// CPU INT8 score from already-quantized operands; same op order as both GPU scorers.
+static float idx_cpu_i8_score(const int8_t* q, const float* qs, const uint16_t* w, const int8_t* k, float ks,
+                              int H, float w_scale) {
+    float tot = 0.0f;
+    for (int h = 0; h < H; ++h) {
+        int32_t dot = 0;
+        for (int d = 0; d < 128; ++d) dot += (int32_t)q[h * 128 + d] * (int32_t)k[d];
+        const float sw = bf16_to_f32(w[h]) * w_scale * qs[h];
+        tot = std::fma(sw, (float)std::max(0, dot), tot);
+    }
+    return ks * tot;
+}
+
+static bool test_idx_fwht_i8_math() {
+    std::mt19937 rng(4242);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    const int H = 4;
+    const float w_scale = 1.0f / std::sqrt(128.0f * H);
+    bool ok = true;
+
+    // 1. FWHT is orthogonal: dot products preserved in FP32.
+    double max_dot_err = 0.0;
+    for (int it = 0; it < 64; ++it) {
+        float a[128], b[128];
+        double ref = 0.0;
+        for (int i = 0; i < 128; ++i) { a[i] = nd(rng); b[i] = nd(rng); ref += (double)a[i] * b[i]; }
+        idx_cpu_fwht128(a); idx_cpu_fwht128(b);
+        double got = 0.0;
+        for (int i = 0; i < 128; ++i) got += (double)a[i] * b[i];
+        max_dot_err = std::max(max_dot_err, std::fabs(got - ref));
+    }
+    ok &= max_dot_err < 1e-3;
+
+    // 2. Quantized score tracks the exact FP32 score; outliers are spread by the FWHT; zero rows give 0, never NaN.
+    const int NK = 512;
+    std::vector<float> q((size_t)H * 128), k((size_t)NK * 128);
+    std::vector<uint16_t> w(H);
+    for (auto& x : q) x = nd(rng);
+    for (int h = 0; h < H; ++h) w[h] = f32_to_bf16((h & 1) ? -0.7f : 1.3f);  // signed head weights
+    for (auto& x : k) x = nd(rng);
+    for (int d = 0; d < 128; ++d) k[(size_t)1 * 128 + d] = 0.0f;       // zero row
+    k[(size_t)2 * 128 + 5] = 400.0f;                                      // extreme outlier
+    std::vector<int8_t> q8((size_t)H * 128), k8((size_t)NK * 128);
+    std::vector<float> qs(H), ks(NK);
+    for (int h = 0; h < H; ++h) {
+        float t[128];
+        std::memcpy(t, &q[(size_t)h * 128], sizeof(t));
+        idx_cpu_fwht128(t);
+        qs[h] = idx_cpu_quant_row(t, &q8[(size_t)h * 128]);
+    }
+    for (int j = 0; j < NK; ++j) {
+        float t[128];
+        std::memcpy(t, &k[(size_t)j * 128], sizeof(t));
+        idx_cpu_fwht128(t);
+        ks[j] = idx_cpu_quant_row(t, &k8[(size_t)j * 128]);
+    }
+    double se = 0.0, sr = 0.0;
+    bool finite = true;
+    for (int j = 0; j < NK; ++j) {
+        float ref = 0.0f;
+        for (int h = 0; h < H; ++h) {
+            double dot = 0.0;
+            for (int d = 0; d < 128; ++d) dot += (double)q[(size_t)h * 128 + d] * k[(size_t)j * 128 + d];
+            ref += w_scale * bf16_to_f32(w[h]) * (float)std::max(0.0, dot);
+        }
+        const float got = idx_cpu_i8_score(q8.data(), qs.data(), w.data(), &k8[(size_t)j * 128], ks[j], H, w_scale);
+        finite &= std::isfinite(got);
+        if (j == 1 && got != 0.0f) finite = false;
+        se += (double)(got - ref) * (got - ref);
+        sr += (double)ref * ref;
+    }
+    const double rel_rmse = std::sqrt(se / std::max(sr, 1e-30));
+    ok &= finite && ks[1] == 0.0f && rel_rmse < 0.03;
+
+    // 3. GPU FWHT+quant kernels match the CPU reference (<= 1 LSB from FP32 order, scales to 1e-5 relative).
+    const int NR = 1024;
+    std::vector<uint16_t> hb((size_t)NR * 128);
+    for (auto& x : hb) x = f32_to_bf16(nd(rng));
+    for (int d = 0; d < 128; ++d) hb[(size_t)3 * 128 + d] = 0;
+    __nv_bfloat16* d_src = nullptr; int8_t* d_q = nullptr; float* d_s = nullptr;
+    cudaMalloc(&d_src, hb.size() * 2);
+    cudaMalloc(&d_q, (size_t)(NR + 7) * 128);
+    cudaMalloc(&d_s, (size_t)(NR + 7) * sizeof(float));
+    cudaMemcpy(d_src, hb.data(), hb.size() * 2, cudaMemcpyHostToDevice);
+    nc_idx_k_cache_append_fwht_i8(d_src, d_q, d_s, 7, NR, 128, 0);  // pos_start = 7
+    std::vector<int8_t> gq((size_t)NR * 128);
+    std::vector<float> gs(NR);
+    cudaMemcpy(gq.data(), d_q + (size_t)7 * 128, gq.size(), cudaMemcpyDeviceToHost);
+    cudaMemcpy(gs.data(), d_s + 7, gs.size() * sizeof(float), cudaMemcpyDeviceToHost);
+    // Q path: same rows viewed as [NR/4][4][128]
+    nc_idx_q_fwht_i8(d_src, d_q, d_s, NR / 4, 4, 128, 0);
+    std::vector<int8_t> gq2((size_t)NR * 128);
+    std::vector<float> gs2(NR);
+    cudaMemcpy(gq2.data(), d_q, gq2.size(), cudaMemcpyDeviceToHost);
+    cudaMemcpy(gs2.data(), d_s, gs2.size() * sizeof(float), cudaMemcpyDeviceToHost);
+    const bool cuda_ok = cudaDeviceSynchronize() == cudaSuccess;
+    cudaFree(d_src); cudaFree(d_q); cudaFree(d_s);
+    int lsb1 = 0, worse = 0;
+    double max_srel = 0.0;
+    for (int r = 0; r < NR; ++r) {
+        float t[128];
+        for (int d = 0; d < 128; ++d) t[d] = bf16_to_f32(hb[(size_t)r * 128 + d]);
+        idx_cpu_fwht128(t);
+        int8_t cq[128];
+        const float cs = idx_cpu_quant_row(t, cq);
+        for (int d = 0; d < 128; ++d) {
+            const int dd = std::abs((int)cq[d] - (int)gq[(size_t)r * 128 + d]);
+            const int dq2 = std::abs((int)gq[(size_t)r * 128 + d] - (int)gq2[(size_t)r * 128 + d]);
+            if (dd == 1) lsb1++; else if (dd > 1) worse++;
+            if (dq2 != 0) worse++;
+        }
+        if (gs[r] != gs2[r] || !std::isfinite(gs[r])) worse++;
+        if (cs > 0.0f) max_srel = std::max(max_srel, (double)std::fabs(gs[r] - cs) / cs);
+        else if (gs[r] != 0.0f) worse++;
+    }
+    ok &= cuda_ok && worse == 0 && max_srel < 1e-5 && lsb1 < NR * 128 / 1000;
+
+    std::printf("[%s] IDX FWHT-128 INT8 math: dot_err=%.2e rel_rmse=%.4f zero_row_ok=%d | GPU vs CPU: 1-LSB=%d worse=%d scale_rel=%.2e\n",
+                ok ? "PASS" : "FAIL", max_dot_err, rel_rmse, (int)(ks[1] == 0.0f), lsb1, worse, max_srel);
+    return ok;
+}
+
+struct IdxI8Case {
+    int T, pos_start;
+};
+
+// Runs one INT8 scorer case on the GPU and checks scores (vs CPU INT8 reference) and the top-k set.
+static bool idx_i8_scorer_case(std::mt19937& rng, int T, int pos_start, bool check_vec_tiled_exact, int& n_bad_out) {
+    const int H = 4, D = 128, K = 2048;
+    const int max_kv = pos_start + T;
+    const float w_scale = 1.0f / std::sqrt((float)(D * H));
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<uint16_t> hq((size_t)T * H * D), hw((size_t)T * H), hk((size_t)max_kv * D);
+    for (auto& v : hq) v = f32_to_bf16(nd(rng));
+    for (size_t i = 0; i < hw.size(); ++i) hw[i] = f32_to_bf16((i % 3 == 1) ? -0.5f : (0.2f + std::fabs(nd(rng))));
+    for (auto& v : hk) v = f32_to_bf16(nd(rng));
+
+    __nv_bfloat16 *dq, *dw, *dk;
+    int8_t *dq8, *dk8;
+    float *dqs, *dks, *dsc, *dsc2;
+    int32_t* dtop;
+    uint32_t* dscr;
+    cudaMalloc(&dq, hq.size() * 2); cudaMalloc(&dw, hw.size() * 2); cudaMalloc(&dk, hk.size() * 2);
+    cudaMalloc(&dq8, hq.size()); cudaMalloc(&dk8, hk.size());
+    cudaMalloc(&dqs, (size_t)T * H * 4); cudaMalloc(&dks, (size_t)max_kv * 4);
+    cudaMalloc(&dsc, (size_t)T * max_kv * 4); cudaMalloc(&dsc2, (size_t)T * max_kv * 4);
+    cudaMalloc(&dtop, (size_t)T * K * 4);
+    cudaMalloc(&dscr, ((size_t)2052 + max_kv) * 4);
+    cudaMemcpy(dq, hq.data(), hq.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dw, hw.data(), hw.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dk, hk.data(), hk.size() * 2, cudaMemcpyHostToDevice);
+    // Fill K in two appends (prefix + tile) like the engine does.
+    nc_idx_k_cache_append_fwht_i8(dk, dk8, dks, 0, pos_start, D, 0);
+    nc_idx_k_cache_append_fwht_i8(dk + (size_t)pos_start * D, dk8, dks, pos_start, T, D, 0);
+    nc_idx_q_fwht_i8(dq, dq8, dqs, T, H, D, 0);
+    cudaMemset(dsc, 0xFF, (size_t)T * max_kv * 4);
+    cudaMemset(dsc2, 0xFF, (size_t)T * max_kv * 4);
+
+    // Default dispatch (tiled on gfx103x for T >= 2) with top-k, then the forced vector fallback scores only.
+    unsetenv("STRATA_NC_IDX_I8_SCORER");
+    nc_dsa_indexer_topk_fwht_i8(dq8, dqs, dw, dk8, dks, dsc, dtop, pos_start, T, H, D, K, 0, dscr, false);
+    setenv("STRATA_NC_IDX_I8_SCORER", "vec", 1);
+    nc_dsa_indexer_topk_fwht_i8(dq8, dqs, dw, dk8, dks, dsc2, nullptr, pos_start, T, H, D, K, 0, nullptr, true);
+    unsetenv("STRATA_NC_IDX_I8_SCORER");
+    const bool cuda_ok = cudaDeviceSynchronize() == cudaSuccess;
+
+    std::vector<int8_t> q8(hq.size()), k8(hk.size());
+    std::vector<float> qs((size_t)T * H), ks(max_kv), sc((size_t)T * max_kv), sc2((size_t)T * max_kv);
+    std::vector<int32_t> top((size_t)T * K);
+    cudaMemcpy(q8.data(), dq8, q8.size(), cudaMemcpyDeviceToHost);
+    cudaMemcpy(k8.data(), dk8, k8.size(), cudaMemcpyDeviceToHost);
+    cudaMemcpy(qs.data(), dqs, qs.size() * 4, cudaMemcpyDeviceToHost);
+    cudaMemcpy(ks.data(), dks, ks.size() * 4, cudaMemcpyDeviceToHost);
+    cudaMemcpy(sc.data(), dsc, sc.size() * 4, cudaMemcpyDeviceToHost);
+    cudaMemcpy(sc2.data(), dsc2, sc2.size() * 4, cudaMemcpyDeviceToHost);
+    cudaMemcpy(top.data(), dtop, top.size() * 4, cudaMemcpyDeviceToHost);
+    cudaFree(dq); cudaFree(dw); cudaFree(dk); cudaFree(dq8); cudaFree(dk8); cudaFree(dqs); cudaFree(dks);
+    cudaFree(dsc); cudaFree(dsc2); cudaFree(dtop); cudaFree(dscr);
+
+    int bad = cuda_ok ? 0 : 1;
+    std::vector<float> ref(max_kv);
+    for (int t = 0; t < T; ++t) {
+        const int vis = pos_start + t + 1;
+        for (int j = 0; j < vis; ++j) {
+            ref[j] = idx_cpu_i8_score(&q8[(size_t)t * H * D], &qs[(size_t)t * H], &hw[(size_t)t * H],
+                                      &k8[(size_t)j * D], ks[j], H, w_scale);
+            const float g = sc[(size_t)t * max_kv + j];
+            const float g2 = sc2[(size_t)t * max_kv + j];
+            const float tol = 1e-5f * std::max(1.0f, std::fabs(ref[j]));
+            if (!(std::fabs(g - ref[j]) <= tol) || !(std::fabs(g2 - ref[j]) <= tol)) bad++;
+            if (check_vec_tiled_exact && std::memcmp(&g, &g2, 4) != 0) bad++;
+        }
+        // Causality: future entries were never written (still the 0xFF fill)
+        for (int j = vis; j < max_kv; ++j) {
+            uint32_t u; std::memcpy(&u, &sc[(size_t)t * max_kv + j], 4);
+            if (u != 0xFFFFFFFFu) bad++;
+        }
+        // Top-k: set size and threshold (ties may pick any member at the boundary)
+        const int32_t* row = &top[(size_t)t * K];
+        if (vis <= K) {
+            for (int i = 0; i < K; ++i) if (row[i] != ((i < vis) ? i : -1)) { bad++; break; }
+        } else {
+            std::vector<float> sorted(ref.begin(), ref.begin() + vis);
+            std::nth_element(sorted.begin(), sorted.begin() + (K - 1), sorted.end(), std::greater<float>());
+            const float kth = sorted[(size_t)K - 1];
+            std::set<int32_t> seen;
+            for (int i = 0; i < K; ++i) {
+                const int32_t j = row[i];
+                if (j < 0 || j >= vis || !seen.insert(j).second || ref[j] < kth) { bad++; break; }
+            }
+        }
+    }
+    n_bad_out = bad;
+    return bad == 0;
+}
+
+static bool test_idx_i8_scorer_parity() {
+    std::mt19937 rng(9001);
+    const IdxI8Case cases[] = {
+        {1, 8191}, {1, 8192}, {1, 100000}, {2, 8191}, {3, 8190}, {8, 4000}, {16, 8177},
+        {32, 8161}, {32, 40000}, {2, 10}, {3, 2046}, {17, 2047}, {32, 0},
+    };
+    bool ok = true;
+    for (const auto& c : cases) {
+        int bad = 0;
+        const bool p = idx_i8_scorer_case(rng, c.T, c.pos_start, false, bad);
+        if (!p) std::printf("    idx int8 scorer case T=%d pos_start=%d: %d bad\n", c.T, c.pos_start, bad);
+        ok &= p;
+    }
+    std::printf("[%s] IDX INT8 scorer vs CPU INT8 reference (T=1..32, tails, causal, top-k, 8192/8193, 100K)\n",
+                ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+static bool test_idx_sdot4_parity() {
+#if defined(STRATA_USE_HIP)
+    hipDeviceProp_t prop{};
+    hipGetDeviceProperties(&prop, 0);
+    if (prop.major != 10 || prop.warpSize != 32) {
+        std::printf("[PASS/CHECK] IDX sdot4 Q-tiled scorer: skipped (gfx%d%d%x is not RDNA2)\n", prop.major, prop.minor, 0);
+        return true;
+    }
+    std::mt19937 rng(31337);
+    const IdxI8Case cases[] = {{2, 8191}, {3, 8192}, {16, 12345}, {32, 65536}, {32, 31}, {7, 2041}};
+    bool ok = true;
+    for (const auto& c : cases) {
+        int bad = 0;
+        const bool p = idx_i8_scorer_case(rng, c.T, c.pos_start, true, bad);
+        if (!p) std::printf("    sdot4 case T=%d pos_start=%d: %d bad\n", c.T, c.pos_start, bad);
+        ok &= p;
+    }
+    // Timing: tiled vs vector at a 32-query tile over 262K keys
+    const int T = 32, H = 4, D = 128, KV = 262144;
+    int8_t *dq8, *dk8; float *dqs, *dks, *dsc; __nv_bfloat16* dw;
+    cudaMalloc(&dq8, (size_t)T * H * D); cudaMalloc(&dk8, (size_t)KV * D);
+    cudaMalloc(&dqs, (size_t)T * H * 4); cudaMalloc(&dks, (size_t)KV * 4);
+    cudaMalloc(&dsc, (size_t)T * KV * 4); cudaMalloc(&dw, (size_t)T * H * 2);
+    cudaMemset(dq8, 1, (size_t)T * H * D); cudaMemset(dk8, 2, (size_t)KV * D);
+    cudaMemset(dqs, 0, (size_t)T * H * 4); cudaMemset(dks, 0, (size_t)KV * 4); cudaMemset(dw, 0, (size_t)T * H * 2);
+    cudaEvent_t e0, e1, e2;
+    cudaEventCreate(&e0); cudaEventCreate(&e1); cudaEventCreate(&e2);
+    const int ps = KV - T;
+    nc_dsa_indexer_topk_fwht_i8(dq8, dqs, dw, dk8, dks, dsc, nullptr, ps, T, H, D, 2048, 0, nullptr, true);
+    cudaEventRecord(e0);
+    for (int i = 0; i < 10; ++i)
+        nc_dsa_indexer_topk_fwht_i8(dq8, dqs, dw, dk8, dks, dsc, nullptr, ps, T, H, D, 2048, 0, nullptr, true);
+    cudaEventRecord(e1);
+    setenv("STRATA_NC_IDX_I8_SCORER", "vec", 1);
+    for (int i = 0; i < 10; ++i)
+        nc_dsa_indexer_topk_fwht_i8(dq8, dqs, dw, dk8, dks, dsc, nullptr, ps, T, H, D, 2048, 0, nullptr, true);
+    unsetenv("STRATA_NC_IDX_I8_SCORER");
+    cudaEventRecord(e2);
+    cudaEventSynchronize(e2);
+    float t_tiled = 0, t_vec = 0;
+    cudaEventElapsedTime(&t_tiled, e0, e1);
+    cudaEventElapsedTime(&t_vec, e1, e2);
+    cudaEventDestroy(e0); cudaEventDestroy(e1); cudaEventDestroy(e2);
+    cudaFree(dq8); cudaFree(dk8); cudaFree(dqs); cudaFree(dks); cudaFree(dsc); cudaFree(dw);
+    std::printf("[%s] IDX sdot4 Q-tiled scorer: bit-exact vs INT8 vector + CPU ref | T=32 x 262K keys: tiled=%.3fms vec=%.3fms (%.2fx)\n",
+                ok ? "PASS" : "FAIL", t_tiled / 10, t_vec / 10, t_vec / (t_tiled + 1e-6f));
+    return ok;
+#else
+    std::printf("[PASS/CHECK] IDX sdot4 Q-tiled scorer: skipped (non-HIP build)\n");
+    return true;
+#endif
+}
+
+// Default path regression: the BF16 indexer must be untouched by the INT8 work. Fixed inputs, CPU FP32 reference,
+// exact top-k on well-separated scores, plus BF16 vs INT8 top-2048 overlap printed as an informational number.
+static bool test_idx_default_bf16_golden() {
+    const int T = 3, H = 4, D = 128, K = 2048, pos_start = 9000;
+    const int max_kv = pos_start + T;
+    const float w_scale = 1.0f / std::sqrt((float)(D * H));
+    std::mt19937 rng(2468);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<uint16_t> hq((size_t)T * H * D), hw((size_t)T * H), hk((size_t)max_kv * D);
+    for (auto& v : hq) v = f32_to_bf16(nd(rng));
+    for (auto& v : hw) v = f32_to_bf16(0.3f + std::fabs(nd(rng)));
+    for (auto& v : hk) v = f32_to_bf16(nd(rng));
+    __nv_bfloat16 *dq, *dw, *dk, *dkc;
+    float *dsc, *dsc8, *dqs, *dks;
+    int8_t *dq8, *dk8;
+    int32_t *dtop, *dtop8;
+    cudaMalloc(&dq, hq.size() * 2); cudaMalloc(&dw, hw.size() * 2); cudaMalloc(&dk, hk.size() * 2);
+    cudaMalloc(&dkc, hk.size() * 2);
+    cudaMalloc(&dsc, (size_t)T * max_kv * 4); cudaMalloc(&dsc8, (size_t)T * max_kv * 4);
+    cudaMalloc(&dtop, (size_t)T * K * 4); cudaMalloc(&dtop8, (size_t)T * K * 4);
+    cudaMalloc(&dq8, hq.size()); cudaMalloc(&dk8, hk.size());
+    cudaMalloc(&dqs, (size_t)T * H * 4); cudaMalloc(&dks, (size_t)max_kv * 4);
+    cudaMemcpy(dq, hq.data(), hq.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dw, hw.data(), hw.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dk, hk.data(), hk.size() * 2, cudaMemcpyHostToDevice);
+    nc_idx_k_cache_append(dk, dkc, 0, max_kv, D, 0);
+    nc_dsa_indexer_topk(dq, dw, dkc, dsc, dtop, pos_start, T, H, D, K, 0, nullptr, false, false);
+    nc_idx_k_cache_append_fwht_i8(dk, dk8, dks, 0, max_kv, D, 0);
+    nc_idx_q_fwht_i8(dq, dq8, dqs, T, H, D, 0);
+    nc_dsa_indexer_topk_fwht_i8(dq8, dqs, dw, dk8, dks, dsc8, dtop8, pos_start, T, H, D, K, 0, nullptr, false);
+    const bool cuda_ok = cudaDeviceSynchronize() == cudaSuccess;
+    std::vector<uint16_t> kc(hk.size());
+    std::vector<float> sc((size_t)T * max_kv);
+    std::vector<int32_t> top((size_t)T * K), top8((size_t)T * K);
+    cudaMemcpy(kc.data(), dkc, kc.size() * 2, cudaMemcpyDeviceToHost);
+    cudaMemcpy(sc.data(), dsc, sc.size() * 4, cudaMemcpyDeviceToHost);
+    cudaMemcpy(top.data(), dtop, top.size() * 4, cudaMemcpyDeviceToHost);
+    cudaMemcpy(top8.data(), dtop8, top8.size() * 4, cudaMemcpyDeviceToHost);
+    cudaFree(dq); cudaFree(dw); cudaFree(dk); cudaFree(dkc); cudaFree(dsc); cudaFree(dsc8); cudaFree(dtop);
+    cudaFree(dtop8); cudaFree(dq8); cudaFree(dk8); cudaFree(dqs); cudaFree(dks);
+
+    bool ok = cuda_ok && std::memcmp(kc.data(), hk.data(), kc.size() * 2) == 0;  // BF16 append is a raw copy
+    double max_err = 0.0, overlap_sum = 0.0, overlap_min = 1.0;
+    for (int t = 0; t < T; ++t) {
+        const int vis = pos_start + t + 1;
+        std::vector<std::pair<float, int>> ref((size_t)vis);
+        for (int j = 0; j < vis; ++j) {
+            float tot = 0.0f;
+            for (int h = 0; h < H; ++h) {
+                float dot = 0.0f;
+                for (int d = 0; d < D; ++d)
+                    dot += bf16_to_f32(hq[((size_t)t * H + h) * D + d]) * bf16_to_f32(hk[(size_t)j * D + d]);
+                tot += bf16_to_f32(hw[(size_t)t * H + h]) * w_scale * std::max(0.0f, dot);
+            }
+            ref[(size_t)j] = {tot, j};
+            max_err = std::max(max_err, (double)std::fabs(sc[(size_t)t * max_kv + j] - tot) / std::max(1.0f, std::fabs(tot)));
+        }
+        std::sort(ref.begin(), ref.end(), [](auto& a, auto& b) { return a.first > b.first; });
+        const float kth = ref[(size_t)K - 1].first;
+        std::set<int32_t> sb(top.begin() + (size_t)t * K, top.begin() + (size_t)(t + 1) * K);
+        for (int i = 0; i < K; ++i) {
+            const int j = ref[(size_t)i].second;
+            if (!sb.count(j) && ref[(size_t)i].first > kth + 1e-3f) { ok = false; break; }
+        }
+        int inter = 0;
+        for (int i = 0; i < K; ++i) inter += (int)sb.count(top8[(size_t)t * K + i]);
+        const double ov = (double)inter / K;
+        overlap_sum += ov;
+        overlap_min = std::min(overlap_min, ov);
+    }
+    ok &= max_err < 1e-3;
+    std::printf("[%s] IDX default BF16 path (raw append, scores vs FP32 ref max_rel=%.2e, top-k) | synthetic BF16-vs-INT8 top-2048 overlap mean=%.2f%% min=%.2f%% (info)\n",
+                ok ? "PASS" : "FAIL", max_err, 100.0 * overlap_sum / T, 100.0 * overlap_min);
+    return ok;
+}
+
+static bool test_idx_format_accounting() {
+    bool ok = nc_idx_session_row_bytes(128, NcIdxKvType::BF16) == 256 &&
+              nc_idx_session_row_bytes(128, NcIdxKvType::FWHT_INT8) == 132;
+    const double saved_512k = 9.0 * (256 - 132) * 524288 / (1024.0 * 1024.0);
+    const double saved_1m = 9.0 * (256 - 132) * 1048576 / (1024.0 * 1024.0);
+    ok &= saved_512k == 558.0 && saved_1m == 1116.0;
+    NcEngineOpts o;
+    ok &= o.idx_kv_type == NcIdxKvType::BF16;  // opt-in only
+    std::printf("[%s] IDX format accounting: 256 -> 132 B/token, 9 caches save %.0f MiB @512K, %.0f MiB @1M; default=bf16\n",
+                ok ? "PASS" : "FAIL", saved_512k, saved_1m);
+    return ok;
+}
+
+static bool test_idx_elastic_cache_mapping() {
+    const uint64_t gran = nc_vmm_granularity(0);
+    if (gran == 0) {
+        std::printf("[PASS/CHECK] IDX elastic VMM dual-range map/shrink/rollback: skipped (CUDA VMM unavailable)\n");
+        return true;
+    }
+    NcVmmRange idx_vmm, scale_vmm;
+    const int max_ctx = 65536;
+    bool ok = idx_vmm.reserve(0, (uint64_t)max_ctx * 128u) &&
+              scale_vmm.reserve(0, (uint64_t)max_ctx * sizeof(float));
+    auto take_ok = [&]() -> uint64_t { return nc_vmm_chunk_new(0, gran); };
+    const int64_t ci0 = (int64_t)(((uint64_t)4096 * 128u + gran - 1) / gran);
+    const int64_t cs0 = (int64_t)(((uint64_t)4096 * sizeof(float) + gran - 1) / gran);
+    ok &= idx_vmm.map_range(0, ci0, take_ok) && scale_vmm.map_range(0, cs0, take_ok);
+    // Simulate partial failure when growing: allow idx_vmm to map, fail scale_vmm, then roll back both.
+    const int64_t pi = idx_vmm.mapped_prefix();
+    const int64_t ps = scale_vmm.mapped_prefix();
+    const int64_t ci1 = (int64_t)(((uint64_t)max_ctx * 128u + gran - 1) / gran);
+    const int64_t cs1 = std::max(ps + 1, (int64_t)(((uint64_t)max_ctx * sizeof(float) + gran - 1) / gran));
+    auto take_fail = [&]() -> uint64_t { return 0; };
+    bool grew = idx_vmm.map_range(0, ci1, take_ok) && scale_vmm.map_range(0, cs1, take_fail);
+    ok &= !grew;
+    for (int64_t c = idx_vmm.chunks() - 1; c >= pi; --c) {
+        uint64_t h = idx_vmm.unmap(c);
+        if (h != 0) nc_vmm_chunk_free(h);
+    }
+    for (int64_t c = scale_vmm.chunks() - 1; c >= ps; --c) {
+        uint64_t h = scale_vmm.unmap(c);
+        if (h != 0) nc_vmm_chunk_free(h);
+    }
+    ok &= (idx_vmm.mapped_prefix() == pi && scale_vmm.mapped_prefix() == ps);
+    idx_vmm.release();
+    scale_vmm.release();
+    std::printf("[%s] IDX elastic VMM dual-range map/shrink/rollback\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+// Environment-gated end-to-end engine test: runs BF16 and INT8 sequentially (never two full engines at once)
+// when STRATA_TEST_NEMOCHONK_MODEL is set. Covers trunk+MTP, top-2048, teacher-forced logits, SAVE/RESTORE
+// with nonzero MTP pos, and cross-format rejection without live-state corruption.
+static bool test_idx_engine_e2e_gated() {
+    const char* model_path = std::getenv("STRATA_TEST_NEMOCHONK_MODEL");
+    if (!model_path || !model_path[0]) {
+        std::printf("[PASS/CHECK] IDX engine E2E (BF16 vs INT8, MTP, session v1/v2): skipped (set STRATA_TEST_NEMOCHONK_MODEL)\n");
+        return true;
+    }
+    const char* mtp_path = std::getenv("STRATA_TEST_NEMOCHONK_MTP");
+    const char* kv_disk = std::getenv("STRATA_TEST_NEMOCHONK_KV_DISK");
+    const char* tf_env = std::getenv("STRATA_TEST_IDX_TF_TOKENS");
+    const int n_tf = (tf_env && tf_env[0]) ? std::max(1, std::atoi(tf_env)) : 64;
+    int n_prompt = 2560;  // > 2048 so DSA Lightning Indexer activates
+    std::vector<int> prompt;
+    if (const char* pf = std::getenv("STRATA_TEST_IDX_PROMPT_FILE"); pf && pf[0]) {
+        TekkenTokenizer tok;
+        std::string terr;
+        if (tok.load_auto(model_path, terr)) {
+            if (FILE* f = std::fopen(pf, "rb")) {
+                std::fseek(f, 0, SEEK_END);
+                long sz = std::ftell(f);
+                std::fseek(f, 0, SEEK_SET);
+                std::string txt((size_t)std::max<long>(0, sz), '\0');
+                if (sz > 0) (void)std::fread(txt.data(), 1, (size_t)sz, f);
+                std::fclose(f);
+                prompt = tok.encode_plain(txt);
+                if ((int)prompt.size() > n_tf + 2560) n_prompt = (int)prompt.size() - n_tf;
+            }
+        }
+    }
+    if ((int)prompt.size() < n_prompt + n_tf) {
+        prompt.resize((size_t)(n_prompt + n_tf));
+        for (int i = 0; i < n_prompt + n_tf; ++i) prompt[(size_t)i] = 1000 + ((i * 131 + 17) % 8000);
+    }
+
+    const std::string bf16_sess = "/tmp/nc_test_idx_v1_bf16.session";
+    const std::string i8_sess   = "/tmp/nc_test_idx_v2_int8.session";
+    std::remove(bf16_sess.c_str());
+    std::remove(i8_sess.c_str());
+
+    auto make_opts = [&](NcIdxKvType itype) {
+        NcEngineOpts o;
+        o.model_dir = model_path;
+        o.max_ctx = std::max(4096, n_prompt + n_tf + 1024);
+        o.max_chunk = 512;
+        o.kv_type = NcKvType::Q8_0;
+        o.idx_kv_type = itype;
+        o.promote_thresh = 0;  // keep expert placement deterministic across SAVE/RESTORE round-trip
+        o.cpu_threads = 6;
+        o.vram_reserve_gib = 0.5f;
+        if (kv_disk && kv_disk[0]) {
+            o.kv_disk_dir = kv_disk;
+            o.kv_gpu_tokens = o.max_ctx;
+        }
+        if (mtp_path && mtp_path[0]) {
+            o.load_mtp = true;
+            o.mtp_dir = mtp_path;
+            o.mtp_depth = 3;
+        }
+        return o;
+    };
+
+    std::vector<int> bf16_top1((size_t)n_tf), i8_top1((size_t)n_tf);
+    std::vector<std::vector<float>> bf16_tf_logits;
+    const int n_rmse_samples = std::min(n_tf, 64);
+    bf16_tf_logits.resize((size_t)n_rmse_samples);
+    std::vector<float> i8_next_uninterrupted, i8_next_restored;
+    double tf_rmse_sum = 0.0, tf_rmse_max = 0.0;
+    uint64_t bf16_mtp_acc = 0, bf16_mtp_dr = 0, i8_mtp_acc = 0, i8_mtp_dr = 0;
+    std::string err;
+
+    // Arm 1: BF16 default
+    {
+        NcEngine eng;
+        if (!eng.load(make_opts(NcIdxKvType::BF16), err)) {
+            std::printf("[FAIL] IDX E2E BF16 load failed: %s\n", err.c_str());
+            return false;
+        }
+        int tok0 = -1;
+        std::vector<float> lg;
+        if (!eng.forward_tokens(prompt.data(), n_prompt, true, &lg, &tok0, err)) {
+            std::printf("[FAIL] IDX E2E BF16 prefill failed: %s\n", err.c_str());
+            return false;
+        }
+        for (int i = 0; i < n_tf; ++i) {
+            const bool need_lg = (i < n_rmse_samples);
+            int pred = -1;
+            if (!eng.forward_tokens(&prompt[(size_t)(n_prompt + i)], 1, need_lg, need_lg ? &bf16_tf_logits[(size_t)i] : nullptr, &pred, err)) {
+                std::printf("[FAIL] IDX E2E BF16 tf step %d failed: %s\n", i, err.c_str());
+                return false;
+            }
+            bf16_top1[(size_t)i] = pred;
+        }
+        if (mtp_path && mtp_path[0]) {
+            int cur = bf16_top1.back();
+            for (int s = 0; s < 4; ++s) {
+                std::vector<int> out;
+                if (!eng.step_mtp_greedy(cur, 3, out, err)) {
+                    std::printf("[FAIL] IDX E2E BF16 step_mtp failed: %s\n", err.c_str());
+                    return false;
+                }
+                cur = out.back();
+            }
+            bf16_mtp_acc = eng.stats().mtp_accepted;
+            bf16_mtp_dr  = eng.stats().mtp_drafted;
+        }
+        auto sr = eng.save_session(bf16_sess);
+        if (!sr.ok) {
+            std::printf("[FAIL] IDX E2E BF16 save_session failed: %s\n", sr.err_msg.c_str());
+            return false;
+        }
+    }
+
+    // Arm 2: INT8 opt-in + teacher-forced parity + session v2 round-trip + cross-format rejection
+    bool ok = true;
+    {
+        NcEngine eng;
+        if (!eng.load(make_opts(NcIdxKvType::FWHT_INT8), err)) {
+            std::printf("[FAIL] IDX E2E INT8 load failed: %s\n", err.c_str());
+            return false;
+        }
+        int tok0 = -1;
+        std::vector<float> lg;
+        if (!eng.forward_tokens(prompt.data(), n_prompt, true, &lg, &tok0, err)) {
+            std::printf("[FAIL] IDX E2E INT8 prefill failed: %s\n", err.c_str());
+            return false;
+        }
+        for (int i = 0; i < n_tf; ++i) {
+            const bool need_lg = (i < n_rmse_samples);
+            int pred = -1;
+            if (!eng.forward_tokens(&prompt[(size_t)(n_prompt + i)], 1, need_lg, need_lg ? &lg : nullptr, &pred, err)) {
+                std::printf("[FAIL] IDX E2E INT8 tf step %d failed: %s\n", i, err.c_str());
+                return false;
+            }
+            i8_top1[(size_t)i] = pred;
+            if (need_lg) {
+                double se = 0.0;
+                const auto& ref = bf16_tf_logits[(size_t)i];
+                const size_t nv = std::min(ref.size(), lg.size());
+                for (size_t j = 0; j < nv; ++j) {
+                    const double d = (double)ref[j] - (double)lg[j];
+                    se += d * d;
+                }
+                const double r = nv ? std::sqrt(se / (double)nv) : 0.0;
+                tf_rmse_sum += r;
+                tf_rmse_max = std::max(tf_rmse_max, r);
+            }
+        }
+        int last_tok = i8_top1.back();
+        if (mtp_path && mtp_path[0]) {
+            for (int s = 0; s < 4; ++s) {
+                std::vector<int> out;
+                if (!eng.step_mtp_greedy(last_tok, 3, out, err)) {
+                    std::printf("[FAIL] IDX E2E INT8 step_mtp failed: %s\n", err.c_str());
+                    return false;
+                }
+                last_tok = out.back();
+            }
+            i8_mtp_acc = eng.stats().mtp_accepted;
+            i8_mtp_dr  = eng.stats().mtp_drafted;
+        }
+        const int pos_before = eng.cur_pos();
+        auto sr = eng.save_session(i8_sess);
+        ok &= sr.ok;
+        // Cross-format restore (v1 BF16 into INT8 engine) must fail without touching live state.
+        auto bad_rr = eng.restore_session(bf16_sess);
+        ok &= (!bad_rr.ok && eng.cur_pos() == pos_before);
+
+        // Uninterrupted next token logits
+        int tok_u = -1;
+        ok &= eng.forward_tokens(&last_tok, 1, true, &i8_next_uninterrupted, &tok_u, err);
+
+        // Restore v2 INT8 session and replay the same next token
+        eng.reset_state();
+        auto rr = eng.restore_session(i8_sess);
+        ok &= (rr.ok && eng.cur_pos() == pos_before);
+        int tok_r = -1;
+        ok &= eng.forward_tokens(&last_tok, 1, true, &i8_next_restored, &tok_r, err);
+        ok &= (tok_u == tok_r);
+        double max_rt_diff = 0.0;
+        for (size_t i = 0; i < i8_next_uninterrupted.size() && i < i8_next_restored.size(); ++i) {
+            max_rt_diff = std::max(max_rt_diff, (double)std::fabs(i8_next_uninterrupted[i] - i8_next_restored[i]));
+        }
+        ok &= (max_rt_diff < 0.25);  // GPU atomicAdd reduction noise is ~1e-2; exact token match is enforced above
+        std::printf("    INT8 session v2 round-trip: tok_u=%d tok_r=%d max_logit_diff=%.2e cross_fmt_rejected=%d\n",
+                    tok_u, tok_r, max_rt_diff, (int)(!bad_rr.ok));
+    }
+
+    // Arm 3: BF16 engine must reject v2 INT8 session
+    {
+        NcEngine eng;
+        if (eng.load(make_opts(NcIdxKvType::BF16), err)) {
+            auto bad_rr = eng.restore_session(i8_sess);
+            ok &= !bad_rr.ok;
+        } else {
+            ok = false;
+        }
+    }
+
+    int top1_match = 0;
+    for (int i = 0; i < n_tf; ++i) top1_match += (int)(bf16_top1[(size_t)i] == i8_top1[(size_t)i]);
+    std::remove(bf16_sess.c_str());
+    std::remove(i8_sess.c_str());
+    std::printf("[%s] IDX engine E2E (tf=%d): Top-1 parity=%d/%d (%.2f%%) logit_rmse mean=%.4f max=%.4f | MTP bf16=%llu/%llu i8=%llu/%llu\n",
+                ok ? "PASS" : "FAIL", n_tf, top1_match, n_tf, 100.0 * top1_match / n_tf,
+                n_rmse_samples ? (tf_rmse_sum / n_rmse_samples) : 0.0, tf_rmse_max,
+                (unsigned long long)bf16_mtp_acc, (unsigned long long)bf16_mtp_dr,
+                (unsigned long long)i8_mtp_acc, (unsigned long long)i8_mtp_dr);
+    return ok;
+}
+
+static double idx_kl_nats(const std::vector<float>& lp, const std::vector<float>& lq) {
+    const size_t n = std::min(lp.size(), lq.size());
+    if (n == 0) return 0.0;
+    double mp = -1e300, mq = -1e300;
+    for (size_t i = 0; i < n; ++i) {
+        if ((double)lp[i] > mp) mp = lp[i];
+        if ((double)lq[i] > mq) mq = lq[i];
+    }
+    double sp = 0.0, sq = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        sp += std::exp((double)lp[i] - mp);
+        sq += std::exp((double)lq[i] - mq);
+    }
+    const double lzp = mp + std::log(sp);
+    const double lzq = mq + std::log(sq);
+    double kl = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        const double log_p = (double)lp[i] - lzp;
+        const double log_q = (double)lq[i] - lzq;
+        const double p = std::exp(log_p);
+        kl += p * (log_p - log_q);
+    }
+    return kl;
+}
+
+static bool test_idx_isolated_kld() {
+    const char* model_path = std::getenv("STRATA_TEST_NEMOCHONK_MODEL");
+    const char* prompt_file = std::getenv("STRATA_TEST_IDX_PROMPT_FILE");
+    if (!model_path || !model_path[0]) return false;
+    const char* tf_env = std::getenv("STRATA_TEST_IDX_TF_TOKENS");
+    const int n_tf = (tf_env && tf_env[0]) ? std::max(1, std::atoi(tf_env)) : 512;
+
+    std::vector<int> prompt;
+    if (prompt_file && prompt_file[0]) {
+        TekkenTokenizer tok;
+        std::string terr;
+        if (tok.load_auto(model_path, terr)) {
+            if (FILE* f = std::fopen(prompt_file, "rb")) {
+                std::fseek(f, 0, SEEK_END);
+                long sz = std::ftell(f);
+                std::fseek(f, 0, SEEK_SET);
+                std::string txt((size_t)std::max<long>(0, sz), '\0');
+                if (sz > 0) (void)std::fread(txt.data(), 1, (size_t)sz, f);
+                std::fclose(f);
+                prompt = tok.encode_plain(txt);
+            }
+        }
+    }
+    const int n_prompt = std::max(2560, (int)prompt.size() - n_tf);
+    if ((int)prompt.size() < n_prompt + n_tf) return false;
+
+    auto run_arm = [&](NcIdxKvType itype, std::vector<std::vector<float>>& out_logits, std::vector<int>& out_top1) -> bool {
+        NcEngineOpts o;
+        o.model_dir = model_path;
+        o.max_ctx = std::max(8192, n_prompt + n_tf + 512);
+        o.max_chunk = 512;
+        o.kv_type = NcKvType::Q8_0;
+        o.idx_kv_type = itype;
+        o.vram_experts_cap_gib = 4.0;  // PIN exact VRAM expert slots across all arms!
+        o.promote_thresh = 0;          // ZERO dynamic LRU promotion!
+        o.cpu_threads = 6;
+        o.vram_reserve_gib = 0.5;
+        if (const char* kd = std::getenv("STRATA_TEST_NEMOCHONK_KV_DISK"); kd && kd[0]) {
+            o.kv_disk_dir = kd;
+            o.kv_gpu_tokens = o.max_ctx;
+        }
+        NcEngine eng;
+        std::string err;
+        if (!eng.load(o, err)) { std::printf("Load fail: %s\n", err.c_str()); return false; }
+        int tok0 = -1;
+        if (!eng.forward_tokens(prompt.data(), n_prompt, false, nullptr, &tok0, err)) return false;
+        out_logits.resize((size_t)n_tf);
+        out_top1.resize((size_t)n_tf);
+        for (int i = 0; i < n_tf; ++i) {
+            if (!eng.forward_tokens(&prompt[(size_t)(n_prompt + i)], 1, true, &out_logits[(size_t)i], &out_top1[(size_t)i], err))
+                return false;
+        }
+        return true;
+    };
+
+    std::vector<std::vector<float>> lg_a, lg_b, lg_i8;
+    std::vector<int> t_a, t_b, t_i8;
+    if (!run_arm(NcIdxKvType::BF16, lg_a, t_a)) return false;
+    if (!run_arm(NcIdxKvType::BF16, lg_b, t_b)) return false;
+    if (!run_arm(NcIdxKvType::FWHT_INT8, lg_i8, t_i8)) return false;
+
+    auto report = [&](const char* label, const std::vector<std::vector<float>>& r, const std::vector<int>& tr,
+                      const std::vector<std::vector<float>>& c, const std::vector<int>& tc) {
+        std::vector<double> kls(n_tf), rmses(n_tf);
+        int top1 = 0;
+        for (int i = 0; i < n_tf; ++i) {
+            kls[i] = idx_kl_nats(r[i], c[i]);
+            double se = 0.0;
+            for (size_t j = 0; j < r[i].size(); ++j) {
+                const double d = (double)r[i][j] - (double)c[i][j];
+                se += d * d;
+            }
+            rmses[i] = std::sqrt(se / (double)r[i].size());
+            top1 += (int)(tr[i] == tc[i]);
+        }
+        auto s_kl = kls;
+        std::sort(s_kl.begin(), s_kl.end());
+        double mean_kl = 0.0, mean_rmse = 0.0;
+        for (int i = 0; i < n_tf; ++i) { mean_kl += kls[i]; mean_rmse += rmses[i]; }
+        mean_kl /= n_tf;
+        mean_rmse /= n_tf;
+        const double med_kl = s_kl[(size_t)(n_tf / 2)];
+        const double p95_kl = s_kl[(size_t)(n_tf * 95 / 100)];
+        const double max_kl = s_kl.back();
+        std::printf("[KLD] %-20s (n=%d, prefix=%d): KL mean=%.6f med=%.6f p95=%.6f max=%.6f nats | exp(KL)=%.5f (+%.3f%% ppl) | Top-1=%d/%d (%.2f%%) | RMSE=%.5f\n",
+                    label, n_tf, n_prompt, mean_kl, med_kl, p95_kl, max_kl,
+                    std::exp(mean_kl), (std::exp(mean_kl) - 1.0) * 100.0,
+                    top1, n_tf, 100.0 * top1 / n_tf, mean_rmse);
+    };
+
+    report("BF16 #1 vs BF16 #2", lg_a, t_a, lg_b, t_b);
+    report("BF16 #1 vs INT8",    lg_a, t_a, lg_i8, t_i8);
+    return true;
+}
+
 static bool test_dense_bf16_prefill_cache() {
     if (!nc_device_has_bf16_tc(0)) {
         std::printf("[PASS/CHECK] Dense BF16 Prefill Cache: skipped on sm_%d (< sm_80)\n", nc_device_sm_version(0));
@@ -2956,6 +3725,12 @@ static bool test_decode_serve_path() {
 
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    if (const char* only = std::getenv("STRATA_TEST_ONLY_IDX_E2E"); only && std::atoi(only) != 0) {
+        return test_idx_engine_e2e_gated() ? 0 : 1;
+    }
+    if (const char* kld = std::getenv("STRATA_TEST_IDX_KLD"); kld && std::atoi(kld) != 0) {
+        return test_idx_isolated_kld() ? 0 : 1;
+    }
     bool ok = true;
     ok &= test_auto_cpu_threads();
     ok &= test_f32_to_bf16_cpu();
@@ -2986,6 +3761,13 @@ int main() {
     ok &= test_mxfp4_tc_grouped_parity();
     ok &= test_mmproj_gguf();
     ok &= test_dsa_indexer_tc_parity();
+    ok &= test_idx_format_accounting();
+    ok &= test_idx_fwht_i8_math();
+    ok &= test_idx_i8_scorer_parity();
+    ok &= test_idx_sdot4_parity();
+    ok &= test_idx_default_bf16_golden();
+    ok &= test_idx_elastic_cache_mapping();
+    ok &= test_idx_engine_e2e_gated();
     ok &= test_dense_bf16_prefill_cache();
     ok &= test_dsa_kv_quant_parity();
     ok &= test_mtp_spec_sampling_single_step();

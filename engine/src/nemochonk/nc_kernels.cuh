@@ -261,6 +261,44 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
                          cudaStream_t stream, uint32_t* topk_scratch = nullptr,
                          bool use_tc = false, bool scores_only = false);  // nc-fastmtp: scores_only leaves the selection to the caller
 
+// ---- Opt-in DSA indexer format (--idx-kv). Independent of NcKvType, which describes ordinary K/V. ----
+enum class NcIdxKvType : uint8_t {
+    BF16 = 0,
+    FWHT_INT8 = 1,
+};
+
+inline const char* nc_idx_kv_type_name(NcIdxKvType t) {
+    return t == NcIdxKvType::FWHT_INT8 ? "int8" : "bf16";
+}
+
+// Session/accounting bytes per token (not a device stride: INT8 K bytes and FP32 scales live in separate arrays).
+inline size_t nc_idx_session_row_bytes(int idx_dim, NcIdxKvType type) {
+    return type == NcIdxKvType::FWHT_INT8
+        ? (size_t)idx_dim + sizeof(float)          // 132 B at D=128
+        : (size_t)idx_dim * sizeof(__nv_bfloat16); // 256 B at D=128
+}
+
+// K: LayerNorm output [T][128] BF16 -> normalized FWHT-128 -> dst[(pos_start+t)*128] INT8 + scales[pos_start+t].
+void nc_idx_k_cache_append_fwht_i8(const __nv_bfloat16* k_idx,
+                                   int8_t* dst, float* scales,
+                                   int pos_start, int T, int idx_dim,
+                                   cudaStream_t stream);
+
+// Q: [T][idx_heads][128] BF16 -> FWHT-128 -> [T][idx_heads][128] INT8 + [T][idx_heads] FP32 scales.
+void nc_idx_q_fwht_i8(const __nv_bfloat16* q_idx,
+                      int8_t* dst, float* scales,
+                      int T, int idx_heads, int idx_dim,
+                      cudaStream_t stream);
+
+void nc_dsa_indexer_topk_fwht_i8(
+    const int8_t* q_i8, const float* q_scales,
+    const __nv_bfloat16* w_idx,
+    const int8_t* k_i8, const float* k_scales,
+    float* score_scratch, int32_t* topk_out,
+    int pos_start, int T, int idx_heads, int idx_dim, int topk,
+    cudaStream_t stream, uint32_t* topk_scratch = nullptr,
+    bool scores_only = false);
+
 void nc_mqa_attention(const __nv_bfloat16* q,
                       const void* k_cache, const void* v_cache,
                       const int32_t* sparse_idx, int topk,

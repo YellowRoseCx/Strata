@@ -7,6 +7,8 @@
 //   [mtp_tokens] int32_t mtp_kv_tokens[mtp_pos]   (only if (flags & 1) && mtp_pos > 0)
 //   [dsa kv]     for dsa_idx in 0..n_dsa-1: k_cache[ntok*kv_row_bytes], v_cache[ntok*kv_row_bytes], idx_k_cache[ntok*idx_row_bytes]
 //   [mtp kv]     if (flags & 1) && mtp_pos > 0: mtp.k_cache[mtp_pos*kv_row_bytes], mtp.v_cache[mtp_pos*kv_row_bytes], mtp.idx_k_cache[mtp_pos*idx_row_bytes]
+// Version 2 (--idx-kv int8 only; flags bit 1, reserved0 = NcIdxKvType::FWHT_INT8, idx_row_bytes = 132): each idx_k_cache
+//   payload is replaced by idx_k_i8[n*128] followed by idx_k_scale[n*4]. Version 1 stays BF16 and byte-identical.
 //   [ckpts]      n_ckpts entries sorted ascending by pos (last entry always has pos == ntok):
 //                  uint32_t ck_pos, uint32_t ck_mtp_pos
 //                  for gdp_idx in 0..n_gdp-1: q_conv, k_conv, v_conv, ssm
@@ -102,7 +104,13 @@ static uint64_t nc_session_model_hash(const NcConfig& cfg, const NcEngineOpts& o
         (uint64_t)opts.kv_type,
         (uint64_t)(is_gguf ? 1 : 0),
     };
-    return nc_fnv1a(h, vals, sizeof(vals));
+    h = nc_fnv1a(h, vals, sizeof(vals));
+    if (opts.idx_kv_type == NcIdxKvType::FWHT_INT8) {
+        // INT8-only format tag; the BF16 hash is unchanged so version-1 sessions keep restoring.
+        static const char kTag[] = "idx-kv:fwht128-int8";
+        h = nc_fnv1a(h, kTag, sizeof(kTag) - 1);
+    }
+    return h;
 }
 
 static inline const char* nc_write_err_kind(const std::filesystem::path& p, uint64_t need_bytes) {
@@ -575,7 +583,9 @@ NcEngine::SessionResult NcEngine::save_session(const std::string& path) {
     const size_t s_bytes = (size_t)cfg_.gdp_n_v_heads * cfg_.gdp_v_head_dim * cfg_.gdp_qk_head_dim * sizeof(float);
     const uint64_t ckpt_gdp_bytes = (uint64_t)cfg_.num_gdp_layers * (uint64_t)(q_bytes + k_bytes + v_bytes + s_bytes);
     const size_t kv_row_b = nc_kv_row_bytes(cfg_.head_dim, opts_.kv_type);
-    const size_t idx_row_b = (size_t)cfg_.dsa_head_dim * 2;
+    const bool idx_i8 = (opts_.idx_kv_type == NcIdxKvType::FWHT_INT8);
+    const size_t idx_row_b = idx_i8 ? nc_idx_session_row_bytes(cfg_.dsa_head_dim, opts_.idx_kv_type)
+                                    : (size_t)cfg_.dsa_head_dim * 2;
 
     // Build canonical dsa_idx -> gpu_slot map.
     std::vector<int> dsa_gpu((size_t)cfg_.num_dsa_layers, -1);
@@ -679,8 +689,8 @@ NcEngine::SessionResult NcEngine::save_session(const std::string& path) {
 
     NcEngineSessionHeader hdr{};
     std::memcpy(hdr.magic, "NCES0001", 8);
-    hdr.version = 1;
-    hdr.flags = save_mtp ? 1u : 0u;
+    hdr.version = idx_i8 ? 2u : 1u;
+    hdr.flags = (save_mtp ? 1u : 0u) | (idx_i8 ? 2u : 0u);
     hdr.model_hash = nc_session_model_hash(cfg_, opts_, impl_->is_gguf);
     hdr.ntok = ntok;
     hdr.mtp_pos = mtp_pos;
@@ -691,6 +701,7 @@ NcEngine::SessionResult NcEngine::save_session(const std::string& path) {
     hdr.kv_row_bytes = (uint32_t)kv_row_b;
     hdr.idx_row_bytes = (uint32_t)idx_row_b;
     hdr.dim = (uint32_t)cfg_.dim;
+    hdr.reserved0 = idx_i8 ? static_cast<uint32_t>(opts_.idx_kv_type) : 0u;
     hdr.ckpt_gdp_bytes = ckpt_gdp_bytes;
     hdr.total_payload_bytes = payload_bytes;
 
@@ -704,6 +715,14 @@ NcEngine::SessionResult NcEngine::save_session(const std::string& path) {
     }
 
     const uint64_t total_bytes = sizeof(NcEngineSessionHeader) + payload_bytes;
+    if (idx_i8) {
+        // Ensure both independent elastic INT8 K and scale VMM ranges are mapped before device copies.
+        const int need_tok = save_mtp ? std::max((int)ntok, (int)mtp_pos) : (int)ntok;
+        std::string map_err;
+        if (!impl_->ensure_kv_mapped(need_tok, cfg_, opts_, stats_, map_err)) {
+            return fail("memory", map_err.empty() ? "elastic_kv_oom" : map_err);
+        }
+    }
     NcSessionWriter wf;
     if (!wf.open(tmp_path.string())) return fail(nc_write_err_kind(dst_path, total_bytes), "open_tmp_failed");
 
@@ -736,8 +755,15 @@ NcEngine::SessionResult NcEngine::save_session(const std::string& path) {
     NcScopedStage stage;
     std::string io_err;
     bool cuda_err = false;
+    // Indexer-K payload: BF16 = idx_k_cache[n*256]; INT8 = idx_k_i8[n*128] then idx_k_scale[n*4] (two device copies).
+    auto save_idx = [&](GpuCtx& sg, const DsaCache& sc, uint32_t n) -> bool {
+        if (!idx_i8) {
+            return nc_dev_to_file(sg.dev_id, sg.stream, sc.idx_k_cache, (size_t)n * idx_row_b, wf, stage, done, total_bytes, last_rep, io_err, cuda_err);
+        }
+        return nc_dev_to_file(sg.dev_id, sg.stream, sc.idx_k_i8, (size_t)n * cfg_.dsa_head_dim, wf, stage, done, total_bytes, last_rep, io_err, cuda_err) &&
+               nc_dev_to_file(sg.dev_id, sg.stream, sc.idx_k_scale, (size_t)n * sizeof(float), wf, stage, done, total_bytes, last_rep, io_err, cuda_err);
+    };
     const size_t kv_bytes = (size_t)ntok * kv_row_b;
-    const size_t idx_bytes = (size_t)ntok * idx_row_b;
     for (int d = 0; d < cfg_.num_dsa_layers; ++d) {
         auto& g = impl_->gpus[(size_t)dsa_gpu[(size_t)d]];
         const auto& dc = impl_->dsa_caches[(size_t)d];
@@ -745,12 +771,12 @@ NcEngine::SessionResult NcEngine::save_session(const std::string& path) {
         if (disk_kv) {
             if (!nc_kv_disk_to_file(*impl_->kv_disk, dc.disk_layer_id, false, (int)ntok, kv_row_b, wf, stage, done, total_bytes, last_rep, io_err) ||
                 !nc_kv_disk_to_file(*impl_->kv_disk, dc.disk_layer_id, true,  (int)ntok, kv_row_b, wf, stage, done, total_bytes, last_rep, io_err) ||
-                !nc_dev_to_file(g.dev_id, g.stream, dc.idx_k_cache, idx_bytes, wf, stage, done, total_bytes, last_rep, io_err, cuda_err)) {
+                !save_idx(g, dc, ntok)) {
                 return fail_write(cuda_err ? "io" : nc_write_err_kind(dst_path, total_bytes - done), io_err);
             }
         } else if (!nc_dev_to_file(g.dev_id, g.stream, dc.k_cache, kv_bytes, wf, stage, done, total_bytes, last_rep, io_err, cuda_err) ||
                    !nc_dev_to_file(g.dev_id, g.stream, dc.v_cache, kv_bytes, wf, stage, done, total_bytes, last_rep, io_err, cuda_err) ||
-                   !nc_dev_to_file(g.dev_id, g.stream, dc.idx_k_cache, idx_bytes, wf, stage, done, total_bytes, last_rep, io_err, cuda_err)) {
+                   !save_idx(g, dc, ntok)) {
             return fail_write(cuda_err ? "io" : nc_write_err_kind(dst_path, total_bytes - done), io_err);
         }
     }
@@ -759,17 +785,16 @@ NcEngine::SessionResult NcEngine::save_session(const std::string& path) {
         auto& gm = impl_->gpus[(size_t)impl_->mtp.gpu_slot];
         const auto& mc = impl_->mtp.cache;
         const size_t mkv_bytes = (size_t)mtp_pos * kv_row_b;
-        const size_t midx_bytes = (size_t)mtp_pos * idx_row_b;
         const bool disk_kv = (mc.disk_layer_id >= 0 && impl_->kv_disk && impl_->kv_disk->is_open());
         if (disk_kv) {
             if (!nc_kv_disk_to_file(*impl_->kv_disk, mc.disk_layer_id, false, (int)mtp_pos, kv_row_b, wf, stage, done, total_bytes, last_rep, io_err) ||
                 !nc_kv_disk_to_file(*impl_->kv_disk, mc.disk_layer_id, true,  (int)mtp_pos, kv_row_b, wf, stage, done, total_bytes, last_rep, io_err) ||
-                !nc_dev_to_file(gm.dev_id, gm.stream, mc.idx_k_cache, midx_bytes, wf, stage, done, total_bytes, last_rep, io_err, cuda_err)) {
+                !save_idx(gm, mc, mtp_pos)) {
                 return fail_write(cuda_err ? "io" : nc_write_err_kind(dst_path, total_bytes - done), io_err);
             }
         } else if (!nc_dev_to_file(gm.dev_id, gm.stream, mc.k_cache, mkv_bytes, wf, stage, done, total_bytes, last_rep, io_err, cuda_err) ||
                    !nc_dev_to_file(gm.dev_id, gm.stream, mc.v_cache, mkv_bytes, wf, stage, done, total_bytes, last_rep, io_err, cuda_err) ||
-                   !nc_dev_to_file(gm.dev_id, gm.stream, mc.idx_k_cache, midx_bytes, wf, stage, done, total_bytes, last_rep, io_err, cuda_err)) {
+                   !save_idx(gm, mc, mtp_pos)) {
             return fail_write(cuda_err ? "io" : nc_write_err_kind(dst_path, total_bytes - done), io_err);
         }
     }
@@ -859,12 +884,18 @@ NcEngine::SessionResult NcEngine::restore_session(const std::string& path) {
     const size_t s_bytes = (size_t)cfg_.gdp_n_v_heads * cfg_.gdp_v_head_dim * cfg_.gdp_qk_head_dim * sizeof(float);
     const uint64_t ckpt_gdp_bytes = (uint64_t)cfg_.num_gdp_layers * (uint64_t)(q_bytes + k_bytes + v_bytes + s_bytes);
     const size_t kv_row_b = nc_kv_row_bytes(cfg_.head_dim, opts_.kv_type);
-    const size_t idx_row_b = (size_t)cfg_.dsa_head_dim * 2;
+    const bool idx_i8 = (opts_.idx_kv_type == NcIdxKvType::FWHT_INT8);
+    const size_t idx_row_b = idx_i8 ? nc_idx_session_row_bytes(cfg_.dsa_head_dim, opts_.idx_kv_type)
+                                    : (size_t)cfg_.dsa_head_dim * 2;
     const uint64_t cur_hash = nc_session_model_hash(cfg_, opts_, impl_->is_gguf);
 
-    if (std::memcmp(hdr.magic, "NCES0001", 8) != 0 || hdr.version != 1) {
+    if (std::memcmp(hdr.magic, "NCES0001", 8) != 0 || hdr.version != (idx_i8 ? 2u : 1u)) {
         close_only();
         return fail("invalid", "bad_magic_or_version");
+    }
+    if (idx_i8 && ((hdr.flags & 2u) == 0 || hdr.reserved0 != static_cast<uint32_t>(NcIdxKvType::FWHT_INT8))) {
+        close_only();
+        return fail("invalid", "model_or_kv_mismatch");
     }
     if (hdr.model_hash != cur_hash ||
         hdr.n_dsa != (uint32_t)cfg_.num_dsa_layers ||
@@ -886,7 +917,7 @@ NcEngine::SessionResult NcEngine::restore_session(const std::string& path) {
         return fail("memory", "session_exceeds_ctx");
     }
     const bool file_has_mtp = (hdr.flags & 1u) != 0 && hdr.mtp_pos > 0;
-    const uint64_t kv_tok_bytes = (uint64_t)kv_row_b * 2 + (uint64_t)idx_row_b;
+    const uint64_t kv_tok_bytes = (uint64_t)hdr.kv_row_bytes * 2 + (uint64_t)hdr.idx_row_bytes;
     const uint64_t ckpt_entry_bytes = 8ull + ckpt_gdp_bytes + (uint64_t)cfg_.dim * 2;
     const uint64_t expected_payload =
         (uint64_t)hdr.ntok * sizeof(int32_t) +
@@ -965,20 +996,26 @@ NcEngine::SessionResult NcEngine::restore_session(const std::string& path) {
 
     NcScopedStage stage;
     std::string io_err;
+    auto restore_idx = [&](GpuCtx& rg, DsaCache& rc, uint32_t n) -> bool {
+        if (!idx_i8) {
+            return nc_file_to_dev(rg.dev_id, rg.stream, rf, rc.idx_k_cache, (size_t)n * idx_row_b, stage, done, file_size, last_rep, io_err);
+        }
+        return nc_file_to_dev(rg.dev_id, rg.stream, rf, rc.idx_k_i8, (size_t)n * cfg_.dsa_head_dim, stage, done, file_size, last_rep, io_err) &&
+               nc_file_to_dev(rg.dev_id, rg.stream, rf, rc.idx_k_scale, (size_t)n * sizeof(float), stage, done, file_size, last_rep, io_err);
+    };
     const size_t kv_bytes = (size_t)hdr.ntok * kv_row_b;
-    const size_t idx_bytes = (size_t)hdr.ntok * idx_row_b;
     for (int d = 0; d < cfg_.num_dsa_layers; ++d) {
         auto& g = impl_->gpus[(size_t)dsa_gpu[(size_t)d]];
         auto& dc = impl_->dsa_caches[(size_t)d];
         const bool disk_kv = (dc.disk_layer_id >= 0 && impl_->kv_disk && impl_->kv_disk->is_open());
         if (disk_kv) {
             if (!nc_file_to_kv_disk(*impl_->kv_disk, g.dev_id, g.stream, dc, (int)hdr.ntok, kv_row_b, rf, done, file_size, last_rep, io_err) ||
-                !nc_file_to_dev(g.dev_id, g.stream, rf, dc.idx_k_cache, idx_bytes, stage, done, file_size, last_rep, io_err)) {
+                !restore_idx(g, dc, hdr.ntok)) {
                 return abort_dirty("io", io_err);
             }
         } else if (!nc_file_to_dev(g.dev_id, g.stream, rf, dc.k_cache, kv_bytes, stage, done, file_size, last_rep, io_err) ||
                    !nc_file_to_dev(g.dev_id, g.stream, rf, dc.v_cache, kv_bytes, stage, done, file_size, last_rep, io_err) ||
-                   !nc_file_to_dev(g.dev_id, g.stream, rf, dc.idx_k_cache, idx_bytes, stage, done, file_size, last_rep, io_err)) {
+                   !restore_idx(g, dc, hdr.ntok)) {
             return abort_dirty("io", io_err);
         }
     }
@@ -988,16 +1025,15 @@ NcEngine::SessionResult NcEngine::restore_session(const std::string& path) {
             auto& gm = impl_->gpus[(size_t)impl_->mtp.gpu_slot];
             auto& mc = impl_->mtp.cache;
             const size_t mkv_bytes = (size_t)hdr.mtp_pos * kv_row_b;
-            const size_t midx_bytes = (size_t)hdr.mtp_pos * idx_row_b;
             const bool disk_kv = (mc.disk_layer_id >= 0 && impl_->kv_disk && impl_->kv_disk->is_open());
             if (disk_kv) {
                 if (!nc_file_to_kv_disk(*impl_->kv_disk, gm.dev_id, gm.stream, mc, (int)hdr.mtp_pos, kv_row_b, rf, done, file_size, last_rep, io_err) ||
-                    !nc_file_to_dev(gm.dev_id, gm.stream, rf, mc.idx_k_cache, midx_bytes, stage, done, file_size, last_rep, io_err)) {
+                    !restore_idx(gm, mc, hdr.mtp_pos)) {
                     return abort_dirty("io", io_err);
                 }
             } else if (!nc_file_to_dev(gm.dev_id, gm.stream, rf, mc.k_cache, mkv_bytes, stage, done, file_size, last_rep, io_err) ||
                        !nc_file_to_dev(gm.dev_id, gm.stream, rf, mc.v_cache, mkv_bytes, stage, done, file_size, last_rep, io_err) ||
-                       !nc_file_to_dev(gm.dev_id, gm.stream, rf, mc.idx_k_cache, midx_bytes, stage, done, file_size, last_rep, io_err)) {
+                       !restore_idx(gm, mc, hdr.mtp_pos)) {
                 return abort_dirty("io", io_err);
             }
         } else {

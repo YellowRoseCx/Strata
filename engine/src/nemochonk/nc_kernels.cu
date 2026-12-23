@@ -169,6 +169,8 @@ __device__ __forceinline__ float warp_reduce_max(float v) {
     return v;
 }
 
+#include "nc_idx_fwht.cuh"
+
 // ============================================================================
 // 1. Wide Residual (3 FP32 streams) - Single-Pass float4 Vectorized Roofline
 // ============================================================================
@@ -4065,6 +4067,7 @@ __global__ void __launch_bounds__(128, 4) k_mxfp4_w2_accum_batched(
 }
 
 #include "nc_rdna2_mxfp4.cuh"
+#include "nc_rdna2_idx.cuh"
 
 void nc_mxfp4_experts_gpu_batched(
     const __nv_bfloat16* latent_in,

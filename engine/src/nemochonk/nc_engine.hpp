@@ -47,6 +47,7 @@ struct NcEngineOpts {
     bool elastic = false;               // --elastic: CUDA VMM dynamic KV <-> experts borrowing
     int kv_init_tokens = 4096;          // --kv-init: initial mapped KV tokens when elastic=true
     NcKvType kv_type = NcKvType::BF16;  // --kv: DSA K/V cache format (bf16 | fp16 | q8_0 | q4_0)
+    NcIdxKvType idx_kv_type = NcIdxKvType::BF16; // --idx-kv bf16|int8 (opt-in FWHT-128 + per-row INT8 indexer K)
     std::string kv_disk_dir;            // --kv-disk-dir PATH: opt-in io_uring+O_DIRECT sparse K/V disk store
     int kv_gpu_tokens = -1;             // --kv-gpu-tokens N: recent GPU K/V window when kv_disk_dir set (-1 = auto 32768)
     int prompt_cache_every = 4096;      // --prompt-cache-every N: periodic GDP checkpoint interval during prefill (0 = off)

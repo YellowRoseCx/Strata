@@ -126,6 +126,7 @@ void print_usage() {
         "  --elastic 0|1          Enable CUDA VMM elastic KV <-> experts VRAM borrowing (default: 0)\n"
         "  --kv-init N            Initial mapped KV tokens when --elastic 1 (default: 4096)\n"
         "  --kv bf16|fp16|q8_0|q4_0  DSA K/V cache format (default: bf16; int8 alias for q8_0)\n"
+        "  --idx-kv bf16|int8        DSA indexer-K cache format (default: bf16; int8 = opt-in FWHT-128 + per-row INT8)\n"
         "  --kv-disk-dir PATH     Opt-in io_uring+O_DIRECT sparse K/V disk directory (zero swap, auto-unlinked)\n"
         "  --kv-gpu-tokens N      Recent K/V tokens kept in VRAM ring when --kv-disk-dir is set (default: 32768)\n"
         "  --prompt-cache-every N Periodic GDP checkpoint interval during prefill (default: 4096, 0 = off)\n"
@@ -930,6 +931,16 @@ int main(int argc, char** argv) {
             else if (v == "q4_0" || v == "q4") opts.kv_type = strata::nemochonk::NcKvType::Q4_0;
             else {
                 std::fprintf(stderr, "Unknown --kv format '%s' (expected bf16, fp16, q8_0, or q4_0)\n", v.c_str());
+                return 2;
+            }
+        }
+        else if (a == "--idx-kv") {
+            std::string v = nx();
+            for (char& ch : v) ch = (char)std::tolower((unsigned char)ch);
+            if (v == "bf16") opts.idx_kv_type = strata::nemochonk::NcIdxKvType::BF16;
+            else if (v == "int8") opts.idx_kv_type = strata::nemochonk::NcIdxKvType::FWHT_INT8;
+            else {
+                std::fprintf(stderr, "Unknown --idx-kv format '%s' (expected bf16 or int8)\n", v.c_str());
                 return 2;
             }
         }
