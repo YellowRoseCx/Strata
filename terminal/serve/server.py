@@ -7302,13 +7302,22 @@ class Service:
                                 eng_last = getattr(self.engine, "last", None) or {}
                                 reused_n = int(eng_last.get("reused") or getattr(self.engine, "reused", 0) or 0)
                                 if (getattr(self.engine, "nemochonk_engine", False) is True
-                                        and not img_keys
                                         and eng_last.get("finish") == "cancel"
                                         and isinstance(prog, tuple) and len(prog) == 2
-                                        and prog[1] == len(ids)
                                         and prog[0] > reused_n
-                                        and prog[0] <= len(ids)):
-                                    self.conv_disk.partial(prog[0])
+                                        and prog[0] <= prog[1]):
+                                    if not img_keys and prog[1] == len(ids):
+                                        self.conv_disk.partial(prog[0])
+                                    elif img_keys and prog[1] >= len(ids):
+                                        # Engine PP counts expanded vision tokens; subtract total expansion conservatively
+                                        # so every token in ids[:safe_n] is guaranteed already prefilled.
+                                        safe_n = min(len(ids), max(0, prog[0] - (prog[1] - len(ids))))
+                                        if safe_n > 0:
+                                            self.conv_disk.partial(safe_n)
+                                        else:
+                                            self.conv_disk.invalidate_live()
+                                    else:
+                                        self.conv_disk.invalidate_live()
                                 else:
                                     self.conv_disk.invalidate_live()
                             elif raw_ids and finish in ("stop", "length"):

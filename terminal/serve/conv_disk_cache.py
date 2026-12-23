@@ -67,6 +67,50 @@ def _lcp(a, b) -> int:
     return i
 
 
+def _find_img_positions(svc, ids: list, img_keys: tuple) -> tuple[int, ...] | None:
+    """Locate each image placeholder's token index inside `ids` when the tokenizer maps 1 placeholder per image."""
+    if not img_keys:
+        return ()
+    tok = getattr(svc, "tok", None)
+    if tok is None or not hasattr(tok, "encode"):
+        return None
+    marker = "[IMG]" if getattr(svc, "nemochonk", False) else "<|image|>" if getattr(svc, "inkling", False) else None
+    if marker is None:
+        return None
+    try:
+        enc = tok.encode(marker, parse_special=True)
+    except Exception:  # noqa: BLE001
+        return None
+    if len(enc) != 1:
+        return None
+    img_tok = int(enc[0])
+    pos = tuple(i for i, t in enumerate(ids) if t == img_tok)
+    return pos if len(pos) == len(img_keys) else None
+
+
+def _lcp_with_images(ids_a, keys_a: tuple, pos_a: tuple[int, ...] | None,
+                     ids_b, keys_b: tuple, pos_b: tuple[int, ...] | None) -> int:
+    """Longest common token prefix where any image placeholders inside the prefix must also share identical
+    content hashes (`img_keys`).  When placeholder positions are known, stops at the first differing image
+    instead of zeroing out all earlier matching text tokens."""
+    n = _lcp(ids_a, ids_b)
+    if not keys_a and not keys_b:
+        return n
+    if pos_a is not None and pos_b is not None and len(pos_a) == len(keys_a) and len(pos_b) == len(keys_b):
+        for k in range(max(len(pos_a), len(pos_b))):
+            pa = pos_a[k] if k < len(pos_a) else len(ids_a)
+            pb = pos_b[k] if k < len(pos_b) else len(ids_b)
+            if pa >= n and pb >= n:
+                return n
+            if k >= len(keys_a) or k >= len(keys_b) or pa != pb or keys_a[k] != keys_b[k]:
+                return min(pa, pb)
+        return n
+    # Fallback when placeholder positions are unknown: require stored image keys to be a prefix of the new keys.
+    if keys_b and keys_b != keys_a[:len(keys_b)]:
+        return 0
+    return n
+
+
 def _session_hash(tokens: list, img_keys: tuple) -> str:
     """Hash the full token sequence + picture keys so threads sharing a long system prefix never collide."""
     h = hashlib.sha1()
@@ -222,9 +266,10 @@ class ConvDiskCache:
         self.max_bytes = int(float(max_gb) * (1 << 30)) if max_gb else 0
         self.min_tokens = max(1, int(min_tokens))
         self.lock = threading.Lock()
-        self.entries: list[dict] = []     # {"path", "tokens", "img_keys", "bytes", "used"}
+        self.entries: list[dict] = []     # {"path", "tokens", "img_keys", "img_positions", "bytes", "used"}
         self.live: list | None = None      # prompt (+ optional reply) tokens of the engine's live session
         self.live_img_keys: tuple = ()     # picture content keys of the live session
+        self.live_img_positions: tuple[int, ...] | None = None  # token index of each picture placeholder in `live`
         self.live_saved = False            # the live session is already on disk as it is
         self.ram: list[list] = []          # conservative mirror of parked RAM sessions, oldest first
         self.proc = None                   # the engine process the mirrors describe
@@ -310,7 +355,7 @@ class ConvDiskCache:
     def _sync_engine(self, svc) -> None:
         proc = getattr(svc.engine, "proc", None)
         if proc is not self.proc:            # a (re)started engine: its RAM cache and live session are empty
-            self.proc, self.live, self.live_img_keys, self.live_saved = proc, None, (), False
+            self.proc, self.live, self.live_img_keys, self.live_img_positions, self.live_saved = proc, None, (), None, False
             self.ram, self.evictions, self.refused_total = [], None, 0
             self._probe_engine_caps(svc)
         try:
@@ -372,6 +417,7 @@ class ConvDiskCache:
         if not force and not self._need_disk_save(live):
             return False
         img_keys = self.live_img_keys
+        img_pos = self.live_img_positions
         name = _session_hash(live, img_keys) + ".session"
         path = str(self.dir / name)
 
@@ -388,15 +434,16 @@ class ConvDiskCache:
         size = int(r.get("bytes") or 0) or (os.path.getsize(path) if os.path.exists(path) else 0)
         saved_n = int(r.get("tokens") or 0)
         # Keep the exact token count reported by the engine for text-only sessions so unfed EOS tokens are never claimed;
-        # for image sessions (where engines like Hy-4 expand 1 placeholder into many image tokens), keep `live` unexpanded.
+        # for image sessions (where engines like Hy-4/NemoChonk expand 1 placeholder into many vision tokens), keep `live` unexpanded.
         saved_toks = list(live[:saved_n]) if (not img_keys and 0 < saved_n < len(live)) else list(live)
         now = time.time()
         for e in list(self.entries):         # remove superseded older snapshots (and any stale record for `path`)
             if e["path"] == path:
                 self.entries.remove(e)
-            elif e["img_keys"] == img_keys[:len(e["img_keys"])] and len(e["tokens"]) <= len(saved_toks):
+            elif len(e["tokens"]) <= len(saved_toks):
                 old_n = len(e["tokens"])
-                lcp = _lcp(e["tokens"], saved_toks)
+                lcp = _lcp_with_images(saved_toks, img_keys, img_pos,
+                                       e["tokens"], e["img_keys"], e.get("img_positions"))
                 # Drop exact prefix ancestors AND prior turns of the same conversation whose trailing [THINK]
                 # block was stripped (matching >= SAME_CONV of the old turn within a 4096-token thinking tail).
                 if lcp == old_n or (
@@ -405,24 +452,25 @@ class ConvDiskCache:
                     self._drop(e)
 
         self.entries.append({"path": path, "tokens": saved_toks, "img_keys": img_keys,
-                             "bytes": size, "used": now})
+                             "img_positions": img_pos, "bytes": size, "used": now})
         self.live_saved = True
         _say(f"saved {len(saved_toks)} tokens ({size / 1048576:.0f} MiB, {time.perf_counter() - t0:.2f} s)")
         self._trim()
         return True
 
     # -- hooks (the caller holds the service FIFO) ------------------------------------------------------------
-    def before(self, svc, ids, img_keys=None) -> None:
+    def before(self, svc, ids, img_keys=None, img_positions=None) -> None:
         if getattr(svc.engine, "batch", 0) or not hasattr(svc.engine, "session_file"):
             return
         with self.lock:
             ids = list(ids)
             keys = tuple(img_keys) if img_keys else ()
+            pos = tuple(img_positions) if img_positions is not None else _find_img_positions(svc, ids, keys)
             try:
-                self._before(svc, ids, keys)
+                self._before(svc, ids, keys, pos)
             finally:
                 # the engine holds this prompt (and its reply) after the request
-                self.live, self.live_img_keys, self.live_saved = ids, keys, False
+                self.live, self.live_img_keys, self.live_img_positions, self.live_saved = ids, keys, pos, False
 
     def after(self, output_ids, _extra=None) -> None:
         """Optional post-generation hook: appends generated reply token IDs to `self.live` so saved disk
@@ -437,29 +485,39 @@ class ConvDiskCache:
                 self.live_saved = False
 
     def partial(self, n_tokens: int) -> None:
-        """Retain a cleanly stopped mid-prefill session truncated to the exact token count the engine holds,
-        so an immediate retry continues in-place or a session switch saves the partial progress to disk."""
+        """Retain a cleanly stopped mid-prefill session truncated to the exact (or conservative unexpanded)
+        token count the engine holds, so an immediate retry continues in-place or a session switch saves
+        the partial progress to disk."""
         with self.lock:
-            if self.live is not None and not self.live_img_keys and 0 < n_tokens <= len(self.live):
-                self.live = self.live[:n_tokens]
-                self.live_saved = False
-                _say(f"kept partial prefill ({n_tokens:,} tokens)")
-            else:
-                self.live, self.live_img_keys, self.live_saved = None, (), False
+            if self.live is not None and 0 < n_tokens <= len(self.live):
+                if not self.live_img_keys:
+                    self.live = self.live[:n_tokens]
+                    self.live_saved = False
+                    _say(f"kept partial prefill ({n_tokens:,} tokens)")
+                    return
+                if self.live_img_positions is not None and len(self.live_img_positions) == len(self.live_img_keys):
+                    keep = sum(1 for p in self.live_img_positions if p < n_tokens)
+                    self.live = self.live[:n_tokens]
+                    self.live_img_keys = self.live_img_keys[:keep]
+                    self.live_img_positions = self.live_img_positions[:keep]
+                    self.live_saved = False
+                    _say(f"kept partial prefill ({n_tokens:,} tokens, {keep} img)")
+                    return
+            self.live, self.live_img_keys, self.live_img_positions, self.live_saved = None, (), None, False
 
     def invalidate_live(self) -> None:
         """Clear tracked live session when the engine dropped its KV state (e.g., nonfinite logits or prefill cancel)."""
         with self.lock:
-            self.live, self.live_img_keys, self.live_saved = None, (), False
+            self.live, self.live_img_keys, self.live_img_positions, self.live_saved = None, (), None, False
 
-    def _pick_best_entry(self, ids: list, img_keys: tuple) -> tuple[dict | None, int]:
+    def _pick_best_entry(self, ids: list, img_keys: tuple,
+                         img_positions: tuple[int, ...] | None = None) -> tuple[dict | None, int]:
         """Pick the entry with the longest common prefix; on equal LCP, prefer the smallest file
         (uses less RAM on restore, reads faster, and is more likely to keep early checkpoints)."""
         best, best_n = None, 0
         for e in self.entries:
-            if e["img_keys"] and e["img_keys"] != img_keys[:len(e["img_keys"])]:
-                continue
-            n = _lcp(ids, e["tokens"])
+            n = _lcp_with_images(ids, img_keys, img_positions,
+                                 e["tokens"], e["img_keys"], e.get("img_positions"))
             if n > best_n:
                 best, best_n = e, n
             elif n == best_n and n > 0 and best is not None:
@@ -467,16 +525,16 @@ class ConvDiskCache:
                     best = e
         return best, best_n
 
-    def _before(self, svc, ids, img_keys: tuple) -> None:
+    def _before(self, svc, ids, img_keys: tuple, img_positions: tuple[int, ...] | None = None) -> None:
         self._sync_engine(svc)
         live = self.live
-        img_match_live = (not self.live_img_keys) or (self.live_img_keys == img_keys[:len(self.live_img_keys)])
-        lcp_live = _lcp(ids, live) if (live and img_match_live) else 0
-        if live and img_match_live and lcp_live >= SAME_CONV * len(live):
+        lcp_live = _lcp_with_images(ids, img_keys, img_positions,
+                                    live, self.live_img_keys, self.live_img_positions) if live else 0
+        if live and lcp_live >= SAME_CONV * len(live):
             return                                   # the live conversation goes on
 
         ram_best = max((_lcp(ids, r) for r in self.ram), default=0)
-        best, best_n = self._pick_best_entry(ids, img_keys)
+        best, best_n = self._pick_best_entry(ids, img_keys, img_positions)
         restore = (best is not None and best_n >= self.min_tokens
                    and best_n > max(ram_best, lcp_live) + min(RESTORE_MARGIN, self.min_tokens)
                    and Path(best["path"]).is_file())
@@ -487,7 +545,13 @@ class ConvDiskCache:
                      f"disk={len(best['tokens']):,}, {best_n:,} reused)")
             else:
                 pct = 100.0 * lcp_live / max(1, len(live))
-                if not img_match_live:
+                img_only_miss = (
+                    bool(self.live_img_keys)
+                    and lcp_live == 0
+                    and (self.live_img_positions is None or img_positions is None)
+                    and self.live_img_keys != img_keys[:len(self.live_img_keys)]
+                )
+                if img_only_miss:
                     _say(f"prefix diverged on images (live={len(self.live_img_keys)} img, new={len(img_keys)} img)")
                 else:
                     tok = getattr(svc, "tok", None)
